@@ -51,9 +51,20 @@ impl UpdatePrompt {
         let modal_id = egui::Id::new(("update-prompt", ready));
         let viewport = ctx.content_rect();
         let edge_gap = 16.0;
-        let width = (viewport.width() - 2.0 * edge_gap).clamp(1.0, 346.0);
+        let width = (viewport.width() - 2.0 * edge_gap).clamp(1.0, 352.0);
         let inset = if width < 280.0 { 14 } else { 20 };
-        let margin = egui::Margin::symmetric(inset, 18);
+        let frame = egui::Frame::NONE
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .inner_margin(egui::Margin::symmetric(inset, 16))
+            .corner_radius(16)
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 7],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if palette.dark { 76 } else { 48 }),
+            });
+        let margin = frame.total_margin().sum();
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Middle,
             modal_id.with("shade"),
@@ -64,193 +75,161 @@ impl UpdatePrompt {
             Color32::from_rgba_unmultiplied(14, 22, 39, if palette.dark { 166 } else { 108 }),
         );
         egui::Modal::new(modal_id)
-            .frame(
-                egui::Frame::NONE
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(14)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 8],
-                        blur: 24,
-                        spread: 0,
-                        color: Color32::from_black_alpha(65),
-                    }),
-            )
+            .frame(frame)
             .backdrop_color(Color32::TRANSPARENT)
             .show(ctx, |ui| {
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
-                let header = self.status_strip(ui, palette, lang, inset);
+                let content_width = (width - margin.x).max(1.0);
+                ui.set_width(content_width);
+                ui.spacing_mut().item_spacing = egui::vec2(BUTTON_GAP, 0.0);
+                let header = self.status_row(ui, palette, lang);
                 let mut choice = header.inner;
-                egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-                    let buttons = if ready {
-                        [
-                            (Choice::Restart, "update.restart_now", ButtonRole::Primary),
-                            (Choice::Later, "update.next_launch", ButtonRole::Secondary),
-                        ]
-                    } else {
-                        [
-                            (Choice::Manual, "update.manual", ButtonRole::External),
-                            (Choice::Resume, "update.resume", ButtonRole::Secondary),
-                        ]
-                    };
-                    let row_width = buttons
-                        .iter()
-                        .map(|(_, key, role)| role.width(ui, lang.t(key)))
-                        .sum::<f32>()
-                        + ui.spacing().item_spacing.x;
-                    let stack = row_width > ui.available_width();
-                    let footer_height = if stack {
-                        2.0 * ACTION_HEIGHT + 4.0
-                    } else {
-                        ACTION_HEIGHT
-                    };
-                    let body_limit = viewport.height()
-                        - header.response.rect.height()
-                        - margin.sum().y
-                        - ACTION_GAP
-                        - footer_height
-                        - 2.0 * edge_gap;
-                    egui::ScrollArea::vertical()
-                        .id_salt("update-message")
-                        .max_height(body_limit.max(28.0))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| self.message(ui, palette, lang, can_install));
-                    ui.add_space(ACTION_GAP);
-                    let mut actions = |ui: &mut egui::Ui| {
-                        let min_width = if stack { ui.available_width() } else { 0.0 };
-                        for (index, (action, key, role)) in buttons.into_iter().enumerate() {
-                            if index != 0 && stack {
-                                ui.add_space(4.0);
-                            }
-                            if dialog_button(
-                                ui,
-                                palette,
-                                lang.t(key),
-                                min_width,
-                                role,
-                                action != Choice::Restart || can_install,
-                            ) {
-                                choice = Some(action);
-                            }
-                        }
-                    };
-                    if stack {
-                        actions(ui);
-                    } else {
-                        ui.horizontal(actions);
+                let buttons = if ready {
+                    [
+                        (Choice::Later, "update.next_launch", ButtonRole::Secondary),
+                        (Choice::Restart, "update.restart_now", ButtonRole::Primary),
+                    ]
+                } else {
+                    [
+                        (Choice::Resume, "update.resume", ButtonRole::Secondary),
+                        (Choice::Manual, "update.manual", ButtonRole::External),
+                    ]
+                };
+                let min_widths = buttons.map(|(_, key, role)| role.width(ui, lang.t(key)));
+                let pair_width = content_width - BUTTON_GAP;
+                let stack = min_widths[0] + min_widths[1] > pair_width;
+                let widths = if stack {
+                    [content_width; 2]
+                } else {
+                    let left = (pair_width / 2.0)
+                        .max(min_widths[0])
+                        .min(pair_width - min_widths[1]);
+                    [left, pair_width - left]
+                };
+                let footer_height = if stack {
+                    2.0 * ACTION_HEIGHT + BUTTON_GAP
+                } else {
+                    ACTION_HEIGHT
+                };
+                let body_height = viewport.height()
+                    - 2.0 * edge_gap
+                    - margin.y
+                    - header.response.rect.height()
+                    - HEADER_GAP
+                    - FOOTER_GAP
+                    - footer_height;
+                ui.add_space(HEADER_GAP);
+                egui::ScrollArea::vertical()
+                    .id_salt("update-message")
+                    .max_height(body_height.max(1.0))
+                    .min_scrolled_height(1.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.message(ui, palette, lang, can_install));
+                let (divider, _) = ui.allocate_exact_size(
+                    egui::vec2(content_width, FOOTER_GAP),
+                    egui::Sense::hover(),
+                );
+                ui.painter().hline(
+                    divider.x_range(),
+                    divider.center().y,
+                    Stroke::new(1.0_f32, palette.border),
+                );
+                let mut button = |ui: &mut egui::Ui, index: usize| {
+                    let (action, key, role) = buttons[index];
+                    if dialog_button(
+                        ui,
+                        palette,
+                        lang.t(key),
+                        widths[index],
+                        role,
+                        action != Choice::Restart || can_install,
+                    ) {
+                        choice = Some(action);
                     }
-                });
+                };
+                if stack {
+                    ui.vertical_centered(|ui| {
+                        button(ui, 1);
+                        ui.add_space(BUTTON_GAP);
+                        button(ui, 0);
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        button(ui, 0);
+                        button(ui, 1);
+                    });
+                }
                 choice
             })
             .inner
     }
 
-    fn status_strip(
+    fn status_row(
         &self,
         ui: &mut egui::Ui,
         palette: &Palette,
         lang: Lang,
-        inset: i8,
     ) -> egui::InnerResponse<Option<Choice>> {
         let ready = matches!(self, Self::Restart { .. });
-        let signal = if ready {
-            palette.download
+        let (signal, label) = if ready {
+            (palette.download, "update.verified")
         } else {
-            palette.warn
+            (palette.warn, "update.software_update")
         };
         let ink = if palette.dark {
             signal
         } else {
             super::mix(signal, palette.text, 0.32)
         };
-        egui::Frame::NONE
-            .fill(super::mix(
+        ui.horizontal(|ui| {
+            let tint = super::mix(
                 palette.surface,
                 signal,
-                if palette.dark { 0.09 } else { 0.07 },
-            ))
-            .corner_radius(egui::CornerRadius {
-                nw: 13,
-                ne: 13,
-                sw: 0,
-                se: 0,
+                if palette.dark { 0.16 } else { 0.11 },
+            );
+            status_icon(ui, ink, tint, ready);
+            ui.label(
+                RichText::new(lang.t(label))
+                    .font(theme::display_font(12.0))
+                    .color(ink),
+            );
+            if ready {
+                return None;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                dialog_button(
+                    ui,
+                    palette,
+                    lang.t("update.later"),
+                    0.0,
+                    ButtonRole::Dismiss,
+                    true,
+                )
+                .then_some(Choice::Later)
             })
-            .inner_margin(egui::Margin::symmetric(inset, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(26.0);
-                    let status = lang.t(if ready {
-                        "update.verified"
-                    } else {
-                        "update.retry_status"
-                    });
-                    let trailing_width = if ready {
-                        (ui.available_width() * 0.35).min(104.0)
-                    } else {
-                        ButtonRole::Dismiss.width(ui, lang.t("update.later"))
-                    };
-                    let gap = ui.spacing().item_spacing.x;
-                    let status_width = (ui.available_width() - trailing_width - gap).max(1.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(status_width, 26.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let font = egui::FontId::proportional(12.0);
-                            if MARK_WIDTH + gap + text_width(ui, status, font.clone())
-                                <= status_width
-                            {
-                                transfer_mark(ui, ink, palette.surface, ready);
-                            }
-                            ui.add(
-                                egui::Label::new(RichText::new(status).font(font).color(ink))
-                                    .wrap(),
-                            );
-                        },
-                    );
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| match self {
-                            Self::Restart { version, .. } => {
-                                let version = format!("v{version}");
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&version)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(palette.subtext),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&version);
-                                None
-                            }
-                            Self::Download { .. } => dialog_button(
-                                ui,
-                                palette,
-                                lang.t("update.later"),
-                                0.0,
-                                ButtonRole::Dismiss,
-                                true,
-                            )
-                            .then_some(Choice::Later),
-                        },
-                    )
-                    .inner
-                })
-                .inner
-            })
+            .inner
+        })
     }
 
     fn message(&self, ui: &mut egui::Ui, palette: &Palette, lang: Lang, can_install: bool) {
         let (title, body) = match self {
-            Self::Restart { .. } => ("update.prompt_title", "update.prompt_body"),
-            Self::Download { .. } => ("update.fallback_title", "update.fallback_body"),
+            Self::Restart { version, .. } => (
+                lang.format("update.prompt_title", &[("version", version)]),
+                "update.prompt_body",
+            ),
+            Self::Download { .. } => (
+                lang.t("update.retry_status").to_owned(),
+                "update.fallback_body",
+            ),
+        };
+        let title_size = if ui.available_width() < 240.0 {
+            21.0
+        } else {
+            24.0
         };
         ui.add(
             egui::Label::new(
-                RichText::new(lang.t(title))
-                    .font(theme::display_font(23.0))
+                RichText::new(title)
+                    .font(theme::display_font(title_size))
                     .color(palette.text),
             )
             .wrap(),
@@ -308,51 +287,34 @@ impl UpdatePrompt {
     }
 }
 
-fn transfer_mark(ui: &mut egui::Ui, ink: Color32, cutout: Color32, ready: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(MARK_WIDTH, 18.0), egui::Sense::hover());
+fn status_icon(ui: &mut egui::Ui, ink: Color32, tint: Color32, ready: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
     let painter = ui.painter();
-    let start = rect.left_center() + egui::vec2(2.0, 0.0);
-    let end = rect.right_center() - egui::vec2(8.0, 0.0);
-    let stroke = Stroke::new(1.5_f32, ink);
-    painter.circle_filled(start, 2.0, ink);
-    painter.line_segment(
-        [
-            start,
-            if ready {
-                end
-            } else {
-                start + egui::vec2(7.0, 0.0)
-            },
-        ],
-        stroke,
-    );
-    painter.circle_filled(end, 7.5, ink);
-    let stroke = Stroke::new(1.6_f32, cutout);
+    let center = rect.center();
+    painter.rect_filled(rect, 9, tint);
     if ready {
+        painter.circle_stroke(center, 7.5, Stroke::new(1.4_f32, ink));
         painter.line(
             vec![
-                end + egui::vec2(-3.5, 0.0),
-                end + egui::vec2(-1.0, 2.5),
-                end + egui::vec2(3.7, -2.6),
+                center + egui::vec2(-3.8, 0.0),
+                center + egui::vec2(-1.0, 2.6),
+                center + egui::vec2(4.0, -2.8),
             ],
-            stroke,
+            Stroke::new(1.6_f32, ink),
         );
     } else {
-        for offset in [-2.0, 2.0] {
-            painter.line_segment(
-                [
-                    end + egui::vec2(offset, -3.0),
-                    end + egui::vec2(offset, 3.0),
-                ],
-                stroke,
-            );
+        for x in [-3.0, 3.0] {
+            let bar =
+                egui::Rect::from_center_size(center + egui::vec2(x, 0.0), egui::vec2(3.0, 12.0));
+            painter.rect_filled(bar, 1.5, ink);
         }
     }
 }
 
 const ACTION_HEIGHT: f32 = 37.0;
-const ACTION_GAP: f32 = 16.0;
-const MARK_WIDTH: f32 = 32.0;
+const HEADER_GAP: f32 = 10.0;
+const FOOTER_GAP: f32 = 26.0;
+const BUTTON_GAP: f32 = 8.0;
 const EXTERNAL_ARROW: f32 = 10.0;
 
 fn text_width(ui: &egui::Ui, label: &str, font: egui::FontId) -> f32 {
@@ -378,17 +340,17 @@ impl ButtonRole {
 
     fn font(self) -> egui::FontId {
         match self {
-            Self::Primary | Self::External => theme::display_font(12.5),
-            Self::Secondary => egui::FontId::proportional(12.5),
-            Self::Dismiss => egui::FontId::proportional(11.5),
+            Self::Primary | Self::External => theme::display_font(13.0),
+            Self::Secondary => egui::FontId::proportional(13.0),
+            Self::Dismiss => egui::FontId::proportional(12.0),
         }
     }
 
     fn padding(self) -> f32 {
-        if self.primary() {
-            14.0
-        } else {
+        if matches!(self, Self::Dismiss) {
             8.0
+        } else {
+            12.0
         }
     }
 
@@ -420,6 +382,11 @@ fn dialog_button(
             (palette.selection_top, palette.panel_bottom)
         } else if primary {
             (palette.selection, palette.on_selection)
+        } else if !dismiss {
+            (
+                super::mix(palette.surface, palette.chip, 0.45),
+                palette.text,
+            )
         } else {
             (Color32::TRANSPARENT, palette.subtext)
         };
@@ -446,7 +413,11 @@ fn dialog_button(
                 width,
                 if dismiss { 26.0 } else { ACTION_HEIGHT },
             ))
-            .stroke(Stroke::NONE)
+            .stroke(if matches!(role, ButtonRole::Secondary) {
+                Stroke::new(1.0_f32, palette.border)
+            } else {
+                Stroke::NONE
+            })
             .corner_radius(8)
             .atom_ui(ui);
         if let Some(rect) = button.rect(arrow) {

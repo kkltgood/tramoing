@@ -121,7 +121,7 @@ impl Manager {
             Ok(_) => {
                 self.phase = Phase::Downloading {
                     pct,
-                    label: "Tramoing".into(),
+                    label: String::new(),
                 };
                 self.job = Some(Job::Download {
                     progress: progress_rx,

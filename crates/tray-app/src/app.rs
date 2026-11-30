@@ -3,6 +3,8 @@
 mod connections_ui;
 #[cfg(windows)]
 mod game_overlay_ui;
+#[cfg(any(windows, test))]
+mod sensor_progress;
 mod update_ui;
 
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -2637,13 +2639,9 @@ impl App {
         }
         let phase = self.sensor_components.phase.clone();
         let update_busy = self.update.is_busy();
+        sensor_progress::show(ui, p, lang, &phase);
         match phase {
-            Phase::Idle | Phase::Checking => {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                    settings_note(ui, p, lang.t("sensors.checking"));
-                });
-            }
+            Phase::Idle | Phase::Checking | Phase::Installing => {}
             Phase::Missing { bytes, reused } => {
                 settings_note(ui, p, lang.t("sensors.missing"));
                 if !reused.is_empty() {
@@ -2666,51 +2664,21 @@ impl App {
                     }
                 });
             }
-            Phase::Downloading { pct, label } | Phase::Pausing { pct, label } => {
-                settings_note(
-                    ui,
-                    p,
-                    &lang.format("sensors.downloading", &[("item", &label)]),
-                );
-                ui.add(
-                    egui::ProgressBar::new(pct)
-                        .desired_width(ui.available_width())
-                        .show_percentage()
-                        .fill(p.accent),
-                );
-                ui.add_space(5.0);
-                let pausing = matches!(self.sensor_components.phase, Phase::Pausing { .. });
+            Phase::Downloading { .. } | Phase::Pausing { .. } => {
                 if settings_action(
                     ui,
                     p,
-                    lang.t(if pausing {
-                        "sensors.pausing"
-                    } else {
-                        "sensors.pause"
-                    }),
-                    !pausing,
+                    lang.t("sensors.pause"),
+                    matches!(phase, Phase::Downloading { .. }),
                 )
                 .clicked()
                 {
                     self.sensor_components.pause();
                 }
             }
-            Phase::Paused { pct, error } => {
+            Phase::Paused { error, .. } => {
                 if let Some(error) = error {
-                    settings_note(
-                        ui,
-                        p,
-                        &lang.format("sensors.download_failed", &[("error", &error)]),
-                    );
-                } else {
-                    settings_note(
-                        ui,
-                        p,
-                        &lang.format(
-                            "sensors.paused",
-                            &[("percent", &format!("{:.0}", pct * 100.0))],
-                        ),
-                    );
+                    settings_note(ui, p, &error);
                 }
                 ui.horizontal_wrapped(|ui| {
                     if settings_action(ui, p, lang.t("sensors.resume"), !update_busy).clicked() {
@@ -2722,7 +2690,7 @@ impl App {
                 });
             }
             Phase::Ready { error } => {
-                settings_note(ui, p, lang.t("sensors.ready"));
+                settings_note(ui, p, lang.t("sensors.install_approval"));
                 if let Some(error) = error {
                     settings_note(
                         ui,
@@ -2737,12 +2705,6 @@ impl App {
                     if settings_action(ui, p, lang.t("sensors.recheck"), true).clicked() {
                         self.sensor_components.inspect();
                     }
-                });
-            }
-            Phase::Installing => {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                    settings_note(ui, p, lang.t("sensors.installing"));
                 });
             }
             Phase::Installed { needs_restart } => {
