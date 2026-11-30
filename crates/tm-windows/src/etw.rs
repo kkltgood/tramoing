@@ -18,11 +18,13 @@ use std::ffi::c_void;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_BUSY, ERROR_CTX_CLOSE_PENDING,
+    ERROR_NOT_READY, ERROR_RETRY, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND, ERROR_WMI_TRY_AGAIN,
+};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, CONTROLTRACE_HANDLE,
     EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
@@ -167,8 +169,8 @@ pub enum EtwError {
     Start(u32),
     /// 启用 provider 失败
     Enable(u32),
-    /// OpenTrace 拿到无效句柄
-    OpenTrace,
+    /// OpenTraceW 返回无效句柄时，同一线程取得的 Win32 错误码。
+    OpenTrace(u32),
     /// 需要管理员权限
     NeedAdmin,
     /// 已经有别的助手在跑（同名 ETW 会话被占用，且管道是通的）
@@ -184,7 +186,7 @@ impl std::fmt::Display for EtwError {
             ),
             Self::Start(c) => write!(f, "启动 ETW 会话失败（Win32 错误 {c}）"),
             Self::Enable(c) => write!(f, "启用内核网络 provider 失败（Win32 错误 {c}）"),
-            Self::OpenTrace => write!(f, "OpenTrace 返回了无效句柄"),
+            Self::OpenTrace(c) => write!(f, "OpenTraceW 打开实时网络会话失败（Win32 错误 {c}）"),
             Self::NeedAdmin => write!(
                 f,
                 "需要管理员权限：Windows 只允许提权进程读取「每进程流量」"
@@ -196,18 +198,27 @@ impl std::fmt::Display for EtwError {
 
 impl std::error::Error for EtwError {}
 
-/// 一个正在运行的 ETW 会话。Drop 时自动停止并回收线程。
+/// 已订阅网络事件的会话。实时消费者和控制器各自拥有对应的 Windows 句柄。
 pub struct EtwSession {
+    consumer: NetworkConsumer,
+    _controller: TraceController,
+}
+
+struct TraceController {
     _instance: crate::instance::InstanceGuard,
     handle: CONTROLTRACE_HANDLE,
-    /// 会话名必须活到 STOP 调用之后
-    logger_name: Vec<u16>,
-    consumer: Option<JoinHandle<()>>,
+}
+
+struct NetworkConsumer {
+    handle: PROCESSTRACE_HANDLE,
+    // OpenTraceW receives pointers into these allocations. Keep them through CloseTrace.
+    _logger_name: Vec<u16>,
+    _sink: Arc<Mutex<Aggregator>>,
 }
 
 impl EtwSession {
-    /// 启动会话并开始把字节累加进 `sink`。会阻塞到消费者线程就绪。
-    pub fn start(sink: Arc<Mutex<Aggregator>>) -> Result<Self, EtwError> {
+    /// 打开实时消费句柄。随后由 `process` 驱动回调，把网络字节累加进 `sink`。
+    pub fn open(sink: Arc<Mutex<Aggregator>>) -> Result<Self, EtwError> {
         // 必须在探测/清理同名会话之前持有跨进程锁。管道忙只表示 UI 已连接，
         // 不能作为助手死亡的依据。Global 与 ETW 会话的机器级作用域一致。
         let instance = crate::instance::InstanceGuard::acquire("Global\\Tramoing-Etw-Owner")
@@ -255,6 +266,20 @@ impl EtwSession {
             });
         }
 
+        Self::attach(instance, handle, logger_name, sink)
+    }
+
+    fn attach(
+        instance: crate::instance::InstanceGuard,
+        handle: CONTROLTRACE_HANDLE,
+        logger_name: Vec<u16>,
+        sink: Arc<Mutex<Aggregator>>,
+    ) -> Result<Self, EtwError> {
+        // Stop the controller on every subsequent startup error while we still own the mutex.
+        let controller = TraceController {
+            _instance: instance,
+            handle,
+        };
         // 订阅内核网络 provider。level=4(Informational)，keyword=0 表示全收。
         // SAFETY: handle 来自 StartTraceW，参数均为只读常量。
         let rc = unsafe {
@@ -270,70 +295,70 @@ impl EtwSession {
             )
         };
         if rc != ERROR_SUCCESS {
-            // 会话已经建起来了，失败也要收掉，否则下次启动会撞名
-            let mut stop_props = TraceProperties::new();
-            unsafe {
-                ControlTraceW(
-                    handle,
-                    std::ptr::null(),
-                    stop_props.as_mut_ptr(),
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-            }
             return Err(EtwError::Enable(rc));
         }
 
-        let (ready_tx, ready_rx) = mpsc::channel();
-
-        let mut session = Self {
-            _instance: instance,
-            handle,
-            logger_name: crate::SESSION_NAME
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect(),
-            consumer: None,
+        // Only OpenTraceW determines readiness. There is no thread-start deadline.
+        let started = Instant::now();
+        log::info!(target: "tramoing::helper", "已启用内核网络事件，正在调用 OpenTraceW");
+        let consumer = NetworkConsumer {
+            handle: open_consumer_with_retry(
+                || open_consumer(&logger_name, &sink),
+                std::thread::sleep,
+            )?,
+            _logger_name: logger_name,
+            _sink: sink,
         };
-        session.consumer = Some(
-            std::thread::Builder::new()
-                .name("etw-consumer".to_owned())
-                .spawn(move || consumer_loop(logger_name, sink, ready_tx))
-                .map_err(|_| EtwError::Start(8))?,
-        );
-        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(session),
-            Ok(Err(e)) => Err(e), // session 的 Drop 停止会话并回收线程
-            Err(_) => Err(EtwError::OpenTrace),
+        log::info!(target: "tramoing::helper", "网络 ETW 消费者已打开，耗时 {} ms", started.elapsed().as_millis());
+        Ok(Self {
+            consumer,
+            _controller: controller,
+        })
+    }
+
+    /// 阻塞到实时会话结束，返回 ProcessTrace 自身的 Win32 状态码。
+    pub fn process(&mut self) -> u32 {
+        self.consumer.process()
+    }
+}
+
+impl NetworkConsumer {
+    fn process(&mut self) -> u32 {
+        // SAFETY: the consumer exclusively owns its handle and callback context for the full call.
+        unsafe { ProcessTrace(&self.handle, 1, std::ptr::null(), std::ptr::null()) }
+    }
+}
+
+impl Drop for NetworkConsumer {
+    fn drop(&mut self) {
+        let code = unsafe { CloseTrace(self.handle) };
+        if !matches!(code, ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING) {
+            log::warn!(target: "tramoing::helper", "CloseTrace 失败（Win32 错误 {code}）");
         }
     }
 }
 
-impl Drop for EtwSession {
+impl Drop for TraceController {
     fn drop(&mut self) {
-        // 先停会话，ProcessTrace 才会返回，消费线程才可能 join
         let mut properties = TraceProperties::new();
-        // SAFETY: properties 与 handle 都还在有效期内
-        unsafe {
+        let code = unsafe {
             ControlTraceW(
                 self.handle,
                 std::ptr::null(),
                 properties.as_mut_ptr(),
                 EVENT_TRACE_CONTROL_STOP,
-            );
+            )
+        };
+        if !matches!(code, ERROR_SUCCESS | ERROR_WMI_INSTANCE_NOT_FOUND) {
+            log::warn!(target: "tramoing::helper", "停止网络 ETW 会话失败（Win32 错误 {code}）");
         }
-        if let Some(t) = self.consumer.take() {
-            let _ = t.join();
-        }
-        let _ = &self.logger_name;
     }
 }
 
-/// 消费线程：打开实时会话并阻塞在 ProcessTrace。
-fn consumer_loop(
-    logger_name: Vec<u16>,
-    sink: Arc<Mutex<Aggregator>>,
-    ready: Sender<Result<(), EtwError>>,
-) {
+fn open_consumer(
+    logger_name: &[u16],
+    sink: &Mutex<Aggregator>,
+) -> Result<PROCESSTRACE_HANDLE, u32> {
     // SAFETY: 全零对 EVENT_TRACE_LOGFILEW 是合法的初始状态
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
     logfile.LoggerName = logger_name.as_ptr() as *mut u16;
@@ -341,21 +366,39 @@ fn consumer_loop(
     logfile.Anonymous1.ProcessTraceMode =
         PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     logfile.Anonymous2.EventRecordCallback = Some(on_event);
-    // Arc 活到 ProcessTrace 返回，所有回调结束后才释放。
-    logfile.Context = Arc::as_ptr(&sink) as *mut c_void;
+    // NetworkConsumer holds the Arc allocation and name until ProcessTrace returns.
+    logfile.Context = std::ptr::from_ref(sink).cast_mut().cast::<c_void>();
 
-    let handle: PROCESSTRACE_HANDLE = unsafe { OpenTraceW(&mut logfile) };
-    if handle.Value == u64::MAX {
-        let _ = ready.send(Err(EtwError::OpenTrace));
-        return;
+    let handle = unsafe { OpenTraceW(&mut logfile) };
+    if handle.Value == usize::MAX as u64 {
+        return Err(unsafe { GetLastError() });
     }
-    let _ = ready.send(Ok(()));
+    Ok(handle)
+}
 
-    // 阻塞，直到会话被 STOP
-    unsafe {
-        ProcessTrace(&handle, 1, std::ptr::null(), std::ptr::null());
-        CloseTrace(handle);
+fn open_consumer_with_retry(
+    mut open: impl FnMut() -> Result<PROCESSTRACE_HANDLE, u32>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<PROCESSTRACE_HANDLE, EtwError> {
+    for delay_ms in [250, 1000, 3000] {
+        match open() {
+            Err(code)
+                if matches!(
+                    code,
+                    ERROR_BUSY
+                        | ERROR_NOT_READY
+                        | ERROR_RETRY
+                        | ERROR_WMI_INSTANCE_NOT_FOUND
+                        | ERROR_WMI_TRY_AGAIN
+                ) =>
+            {
+                log::warn!(target: "tramoing::helper", "OpenTraceW 暂不可用（Win32 错误 {code}），{delay_ms} ms 后重试");
+                sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result.map_err(EtwError::OpenTrace),
+        }
     }
+    open().map_err(EtwError::OpenTrace)
 }
 
 /// ETW 回调。跑在系统的实时线程上，做的事越少越好。
@@ -496,40 +539,194 @@ mod tests {
     }
 
     #[test]
+    fn open_consumer_retries_until_the_session_is_ready() {
+        let mut results = [
+            Err(ERROR_WMI_INSTANCE_NOT_FOUND),
+            Err(ERROR_NOT_READY),
+            Ok(PROCESSTRACE_HANDLE { Value: 42 }),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        let handle =
+            open_consumer_with_retry(|| results.next().unwrap(), |delay| delays.push(delay))
+                .unwrap();
+        assert_eq!(handle.Value, 42);
+        assert_eq!(delays, [Duration::from_millis(250), Duration::from_secs(1)]);
+    }
+
+    #[test]
+    fn open_consumer_keeps_the_final_native_error_and_bounds_retries() {
+        let mut attempts = 0;
+        let result = open_consumer_with_retry(
+            || {
+                attempts += 1;
+                Err(ERROR_BUSY)
+            },
+            |_| {},
+        );
+        assert!(matches!(result, Err(EtwError::OpenTrace(ERROR_BUSY))));
+        assert_eq!(attempts, 4);
+
+        let result = open_consumer_with_retry(
+            || Err(ERROR_ACCESS_DENIED),
+            |_| panic!("permanent error was retried"),
+        );
+        let Err(error) = result else {
+            panic!("failed OpenTraceW reported ready")
+        };
+        assert!(matches!(error, EtwError::OpenTrace(ERROR_ACCESS_DENIED)));
+        assert!(error.to_string().contains("OpenTraceW"));
+        assert!(error.to_string().contains("Win32 错误 5"));
+    }
+
+    #[test]
     #[ignore = "requires administrator; starts only the isolated Tramoing-Etw-Verification session"]
     fn native_realtime_session_restarts_after_control_overwrites_properties() {
-        let name: Vec<u16> = "Tramoing-Etw-Verification"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
+        use windows_sys::Win32::System::Diagnostics::Etw::{
+            EventWrite, EVENT_DATA_DESCRIPTOR, EVENT_DATA_DESCRIPTOR_0, EVENT_DESCRIPTOR,
+        };
+
+        let process = std::process::id();
+        let logger = format!("Tramoing-Etw-Verification-{process}");
+        let name: Vec<u16> = logger.encode_utf16().chain(Some(0)).collect();
+        let owner = format!("Local\\{logger}-Owner");
+        let provider = windows_sys::core::GUID::from_u128(
+            0x5d3393de_fcf3_4ca6_8a5b_557e00000000 | u128::from(process),
+        );
+        struct Registration(i64);
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                unsafe { EventUnregister(self.0) };
+            }
+        }
+        let mut registration = 0;
+        let rc = unsafe { EventRegister(&provider, None, std::ptr::null(), &mut registration) };
+        assert_eq!(rc, ERROR_SUCCESS, "register test provider: {rc}");
+        let registration = Registration(registration as i64);
+
+        // Emit a version-0 IPv4 send from our own provider. The reserved test
+        // addresses are only ETW payload bytes; no socket or external traffic is needed.
+        let marker_pid = 0xfedc_ba91u32;
+        let marker_bytes = 1234u32;
+        let event = EVENT_DESCRIPTOR {
+            Id: 42,
+            Version: 0,
+            Channel: 0,
+            Level: 4,
+            Opcode: 0,
+            Task: 0,
+            Keyword: 0,
+        };
+        let mut payload = [0u8; 20];
+        payload[..4].copy_from_slice(&marker_pid.to_le_bytes());
+        payload[4..8].copy_from_slice(&marker_bytes.to_le_bytes());
+        payload[8..16].copy_from_slice(&[192, 0, 2, 2, 192, 0, 2, 1]);
+        let data = EVENT_DATA_DESCRIPTOR {
+            Ptr: payload.as_ptr() as u64,
+            Size: payload.len() as u32,
+            Anonymous: EVENT_DATA_DESCRIPTOR_0 { Reserved: 0 },
+        };
+
         let mut properties = TraceProperties::new();
-        for _ in 0..2 {
+        for cycle in 1..=2 {
+            let instance = crate::instance::InstanceGuard::acquire(&owner)
+                .unwrap()
+                .expect("verification session owner");
+            let sink = Arc::new(Mutex::new(Aggregator::new()));
             let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
             let rc = start_trace(&mut handle, &name, &mut properties);
-            assert_eq!(rc, ERROR_SUCCESS, "real-time StartTraceW: {rc}");
-            let enabled = unsafe {
+            assert_eq!(rc, ERROR_SUCCESS, "cycle {cycle} StartTraceW: {rc}");
+            let EtwSession {
+                _controller: controller,
+                mut consumer,
+            } = EtwSession::attach(instance, handle, name.clone(), sink.clone())
+                .unwrap_or_else(|error| panic!("cycle {cycle} consumer startup: {error}"));
+            let worker = std::thread::spawn(move || {
+                // Leave the opened consumer idle past the old five-second deadline on restart.
+                if cycle == 2 {
+                    std::thread::sleep(Duration::from_secs(6));
+                }
+                consumer.process()
+            });
+            let rc = unsafe {
                 EnableTraceEx2(
                     handle,
-                    &PROVIDER,
+                    &provider,
                     EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                    4,
+                    event.Level,
                     0,
                     0,
-                    0,
+                    10_000,
                     std::ptr::null(),
                 )
             };
-            // Always stop our session, including on provider-enabling failure.
-            let stopped = unsafe {
+            assert_eq!(
+                rc, ERROR_SUCCESS,
+                "cycle {cycle} enable test provider: {rc}"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if worker.is_finished() {
+                    let rc = worker.join().expect("ProcessTrace worker panicked");
+                    panic!("cycle {cycle} ProcessTrace returned before teardown: {rc}");
+                }
+                let rc = unsafe { EventWrite(registration.0, &event, 1, &data) };
+                assert_eq!(rc, ERROR_SUCCESS, "cycle {cycle} EventWrite: {rc}");
+                let frame = sink.lock().unwrap().snapshot_with(|_| String::new());
+                if frame
+                    .procs
+                    .iter()
+                    .any(|entry| entry.pid == marker_pid && entry.tx >= u64::from(marker_bytes))
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "cycle {cycle} never received the test event"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            // Exercise the next start with properties overwritten by Windows.
+            properties = TraceProperties::new();
+            let rc = unsafe {
                 ControlTraceW(
                     handle,
                     std::ptr::null(),
                     properties.as_mut_ptr(),
-                    EVENT_TRACE_CONTROL_STOP,
+                    EVENT_TRACE_CONTROL_QUERY,
                 )
             };
-            assert_eq!(enabled, ERROR_SUCCESS, "EnableTraceEx2: {enabled}");
-            assert_eq!(stopped, ERROR_SUCCESS, "ControlTraceW stop: {stopped}");
+            assert_eq!(rc, ERROR_SUCCESS, "cycle {cycle} query live session: {rc}");
+            assert_eq!(&properties.logger_name[..name.len()], &name);
+
+            drop(controller);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !worker.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "cycle {cycle} ProcessTrace did not return after stopping the session"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let rc = worker.join().expect("ProcessTrace worker panicked");
+            assert_eq!(rc, ERROR_SUCCESS, "cycle {cycle} ProcessTrace: {rc}");
+            let mut probe = TraceProperties::new();
+            let rc = unsafe {
+                ControlTraceW(
+                    CONTROLTRACE_HANDLE { Value: 0 },
+                    name.as_ptr(),
+                    probe.as_mut_ptr(),
+                    EVENT_TRACE_CONTROL_QUERY,
+                )
+            };
+            assert_eq!(
+                rc, ERROR_WMI_INSTANCE_NOT_FOUND,
+                "cycle {cycle} session cleanup: {rc}"
+            );
         }
     }
 }

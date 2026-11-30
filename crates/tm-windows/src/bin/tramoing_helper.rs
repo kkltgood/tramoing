@@ -27,6 +27,7 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ mod win {
     use tm_windows::etw::{self, EtwSession};
     use tm_windows::pipe::PipeServer;
     use tm_windows::proc::PathCache;
+    use tm_windows::proto::Frame;
     use tm_windows::scheduled_task::{self, TASK_NAME};
 
     pub const LOG_HINT: &str = r"%LOCALAPPDATA%\Tramoing\helper.log";
@@ -85,7 +87,7 @@ mod win {
         log("助手启动");
 
         let agg = Arc::new(Mutex::new(Aggregator::new()));
-        let _session = match EtwSession::start(agg.clone()) {
+        let mut session = match EtwSession::open(agg.clone()) {
             Ok(s) => {
                 log("ETW 会话已启动（Microsoft-Windows-Kernel-Network）");
                 s
@@ -119,10 +121,7 @@ mod win {
         });
 
         // 采样不随 UI 是否连接而停止。原始 PID 表每秒取走，避免无人连接时无限积累。
-        let latest = Arc::new((
-            Mutex::new(tm_windows::proto::Frame::new(0, Vec::new())),
-            Condvar::new(),
-        ));
+        let latest = Arc::new((Mutex::new(Frame::new(0, Vec::new())), Condvar::new()));
         let output = latest.clone();
         std::thread::spawn(move || {
             let mut cache = PathCache::new();
@@ -143,6 +142,33 @@ mod win {
                 std::thread::sleep(Duration::from_secs(1).saturating_sub(tick.elapsed()));
             }
         });
+
+        let collecting = Arc::new(AtomicBool::new(true));
+        let pipe_collecting = collecting.clone();
+        let pipe = std::thread::Builder::new()
+            .name("statistics-pipe".into())
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(|| serve_statistics(&latest, &pipe_collecting));
+                if result.is_err() {
+                    // panic hook 已记录原因，退出后由计划任务重新启动助手。
+                    std::process::exit(1);
+                }
+            });
+        if let Err(error) = pipe {
+            log::error!(target: "tramoing::helper", "创建统计管道线程失败：{error}");
+            drop(session);
+            std::process::exit(1);
+        }
+
+        let code = session.process();
+        collecting.store(false, Ordering::Release);
+        log::error!(target: "tramoing::helper", "网络采集已停止（ProcessTrace 返回 {code}），采集助手退出");
+        drop(session);
+        std::process::exit(1);
+    }
+
+    fn serve_statistics(latest: &(Mutex<Frame>, Condvar), collecting: &AtomicBool) {
         let mut scratch = Vec::with_capacity(64 * 1024);
 
         loop {
@@ -172,6 +198,9 @@ mod win {
                         .unwrap()
                         .clone()
                 };
+                if !collecting.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Err(e) = server.send_frame(&frame, &mut scratch) {
                     log(&format!("推送中断：{e}"));
                     break;

@@ -194,9 +194,9 @@ cargo test -p tm-windows task_definition_passes_windows_scheduler_validation --l
 # 读取真实 CPU / GPU 性能计数器
 cargo test -p tm-windows native_cpu_and_gpu_return_percentages --locked -- --ignored --nocapture
 
-# 管理员终端：独立 ETW 会话启动、启用内核网络 provider、停止后再次启动。
-# 仅使用 Tramoing-Etw-Verification，不连接或清理正在使用的采集助手。
-cargo test -p tm-windows native_realtime_session_restarts_after_control_overwrites_properties --locked -- --ignored --nocapture
+# 在管理员终端复测 Windows CI 和 x64、ARM64 打包前共用的网络 ETW 测试。
+# 它在独立会话中发送测试事件，核对实时消费者按 PID 累计的字节，并验证停止后能重新采集。成功结果应包含 1 passed。
+cargo test --locked -p tm-windows --lib etw::tests::native_realtime_session_restarts_after_control_overwrites_properties -- --exact --ignored
 
 # 需要交互式桌面，会临时创建任务栏控件
 cargo test -p tm-windows native_child_lifecycle_and_clicks --locked -- --ignored --nocapture

@@ -127,6 +127,11 @@ jobs:
       - run: node --test packaging/update/*.test.cjs
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - name: Verify the Windows network ETW consumer starts and restarts
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/verify-windows-etw.sh --target "${{ matrix.target }}"
       - run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - name: Install NSIS if needed
         if: runner.os == 'Windows'
