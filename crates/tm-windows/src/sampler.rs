@@ -3,7 +3,7 @@ use crate::pipe::{PipeClient, PipeError};
 use crate::proto::Frame;
 use std::time::{Duration, Instant};
 use tm_core::{AppKey, ProcSample};
-use tm_sampler::{Sampler, SamplerError};
+use tm_sampler::{CounterSession, Sampler, SamplerError};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 
 fn source_error(error: PipeError) -> SamplerError {
@@ -26,6 +26,7 @@ pub struct WindowsSampler {
     client: Option<PipeClient>,
     reset: bool,
     last_seq: Option<u64>,
+    session_id: Option<[u8; 16]>,
     source_clock: Option<(u64, Instant)>,
     last_source_us: Option<u64>,
     sampled_at: Option<Instant>,
@@ -37,6 +38,7 @@ impl WindowsSampler {
             client: None,
             reset: false,
             last_seq: None,
+            session_id: None,
             source_clock: None,
             last_source_us: None,
             sampled_at: None,
@@ -46,12 +48,18 @@ impl WindowsSampler {
     fn reset_connection(&mut self) {
         self.reset = true;
         self.last_seq = None;
+        self.session_id = None;
         self.source_clock = None;
         self.last_source_us = None;
         self.sampled_at = None;
     }
 
     fn accept_frame(&mut self, frame: Frame, received_at: Instant) -> Option<Vec<ProcSample>> {
+        // A replacement helper may already have reached the same sequence. Check
+        // its explicit identity before treating a frame as a transport duplicate.
+        if self.last_seq.is_some() && self.session_id != frame.session_id {
+            self.reset_connection();
+        }
         if self.last_seq == Some(frame.seq) {
             return None;
         }
@@ -64,6 +72,7 @@ impl WindowsSampler {
             self.reset_connection();
         }
         self.last_seq = Some(frame.seq);
+        self.session_id = frame.session_id;
         self.last_source_us = frame.sampled_at_us;
         self.sampled_at = if let Some(at) = frame.sampled_at_us {
             let (base, anchor) = *self.source_clock.get_or_insert((at, received_at));
@@ -125,6 +134,13 @@ impl Sampler for WindowsSampler {
 
     fn counters_start_at_zero(&self) -> bool {
         true
+    }
+    fn counter_session(&self) -> Option<CounterSession> {
+        Some(CounterSession {
+            id: self.session_id?,
+            sequence: self.last_seq?,
+            sampled_at_us: self.last_source_us,
+        })
     }
     fn take_reset(&mut self) -> bool {
         std::mem::take(&mut self.reset)
@@ -218,11 +234,45 @@ mod tests {
     }
 
     #[test]
+    fn explicit_session_survives_reconnect_and_distinguishes_equal_sequence_restart() {
+        let start = Instant::now();
+        let mut sampler = WindowsSampler::spawn().unwrap();
+        let mut first = frame(10, Some(9_000_000), 100);
+        first.session_id = Some([1; 16]);
+        let first = Frame::decode(&first.encode().unwrap()).unwrap();
+        sampler.accept_frame(first.clone(), start).unwrap();
+        let original = sampler.counter_session().unwrap();
+        assert_eq!(original.id, [1; 16]);
+        sampler.reset_connection();
+        assert!(sampler.counter_session().is_none());
+        sampler
+            .accept_frame(first.clone(), start + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(sampler.counter_session(), Some(original));
+        assert!(sampler.take_reset());
+        assert!(sampler.accept_frame(first.clone(), start).is_none());
+
+        // The new helper can reach the same seq/time before we reconnect.
+        // Its counters are unrelated even if those positional fields match.
+        let mut replacement = first;
+        replacement.session_id = Some([2; 16]);
+        replacement.procs[0].rx = 5_000;
+        let accepted = sampler
+            .accept_frame(replacement, start + Duration::from_secs(6))
+            .unwrap();
+        assert_eq!(accepted[0].rx_total, 5_000);
+        assert_eq!(sampler.counter_session().unwrap().id, [2; 16]);
+        assert!(sampler.take_reset());
+        assert_eq!(sampler.sampled_at(), Some(start + Duration::from_secs(6)));
+    }
+
+    #[test]
     fn legacy_frames_keep_arrival_time_fallback_and_deduplication() {
         let mut sampler = WindowsSampler::spawn().unwrap();
         let now = Instant::now();
         assert!(sampler.accept_frame(frame(1, None, 100), now).is_some());
         assert_eq!(sampler.sampled_at(), None);
+        assert!(sampler.counter_session().is_none());
         assert!(sampler.accept_frame(frame(1, None, 100), now).is_none());
         assert!(sampler.accept_frame(frame(2, None, 200), now).is_some());
     }

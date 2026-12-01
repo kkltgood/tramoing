@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tm_core::{AppKey, AppRate, RateCalculator, WindowTracker, MAX_SLOTS};
-use tm_sampler::{MockSampler, Sampler, SamplerError};
+use tm_sampler::{CounterSession, MockSampler, Sampler, SamplerError};
 use tm_store::Store;
 
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
@@ -16,6 +16,59 @@ const RESTART_AFTER: Duration = Duration::from_secs(15);
 const NOTIFY_AFTER: Duration = Duration::from_secs(30);
 pub const TREND_SAMPLES: usize = 60;
 type Deltas = Vec<(AppKey, u64, u64)>;
+
+/// Kept by the engine so a replacement sampler can resume the same helper's
+/// counters. Clearing visible rates during a failure must not erase this baseline.
+#[derive(Default)]
+struct CounterContinuity {
+    previous: Option<CounterSession>,
+    restarted: bool,
+    source_clock: Option<(u64, Instant)>,
+}
+
+impl CounterContinuity {
+    fn restarted(&mut self) {
+        self.restarted = true;
+    }
+
+    fn needs_reset(&mut self, current: Option<CounterSession>, source_reset: bool) -> bool {
+        let reset = match (self.previous, current) {
+            (Some(previous), Some(current)) => {
+                // A transport reset alone does not reset counters. Identity and
+                // position must both agree before overriding that conservative hint.
+                previous.id != current.id
+                    || current.sequence < previous.sequence
+                    || match (previous.sampled_at_us, current.sampled_at_us) {
+                        (Some(previous), Some(current)) => current < previous,
+                        (None, None) => false,
+                        _ => true,
+                    }
+            }
+            (None, None) => self.restarted || source_reset,
+            _ => true,
+        };
+        self.previous = current;
+        self.restarted = false;
+        if reset {
+            self.source_clock = None;
+        }
+        reset
+    }
+
+    fn source_time(&mut self, mapped: Option<Instant>, received_at: Instant) -> Option<Instant> {
+        let Some(at) = self.previous.and_then(|session| session.sampled_at_us) else {
+            return mapped;
+        };
+        // The transport's first-frame delay can change after reconnect. Keep
+        // the raw-source anchor beside the retained counter baseline, including
+        // when the sampler object is replaced, so that rate intervals cannot
+        // shrink to the difference between two unrelated transport anchors.
+        let (base, anchor) = *self
+            .source_clock
+            .get_or_insert((at, mapped.unwrap_or(received_at)));
+        anchor.checked_add(Duration::from_micros(at.checked_sub(base)?))
+    }
+}
 
 struct SamplerIssue {
     level: log::Level,
@@ -138,14 +191,17 @@ pub struct Snapshot {
     pub trend: Vec<[f64; 2]>,
     pub session_rx: u64,
     pub session_tx: u64,
-    pub day_rx: u64,
-    pub day_tx: u64,
+    /// None means the history total is unavailable or known to be incomplete;
+    /// Some((0, 0)) is a successfully queried empty 24-hour window.
+    pub day_totals: Option<(u64, u64)>,
+    pub day_error: Option<String>,
     pub error: Option<String>,
     pub mock: bool,
     pub store_error: Option<String>,
 }
 
 pub mod connections;
+mod history;
 
 /// App 持有线程所有权。正常退出时通知停止、提交最后一批，再回收采集器。
 pub struct Engine {
@@ -340,14 +396,14 @@ where
             let mock = std::env::var_os("TM_FORCE_MOCK").is_some();
             let mut sampler: Option<Box<dyn Sampler>> = None;
             let mut calc = RateCalculator::new();
+            let mut continuity = CounterContinuity::default();
             let mut tracker = WindowTracker::new(MAX_SLOTS);
             let mut pending = Pending::default();
             let mut store = None;
-            let mut store_error = None;
+            let mut history = history::Maintenance::default();
             let mut last_flush = Instant::now() - FLUSH_EVERY;
-            let mut last_prune = Instant::now();
+            let mut last_sweep = Instant::now();
             let mut health = SamplerHealth::new(Instant::now());
-            let mut day = (0, 0);
             let mut retry_at = Instant::now();
             let mut backoff = 1u64;
             let mut trend = VecDeque::with_capacity(TREND_SAMPLES);
@@ -359,7 +415,7 @@ where
                 if sampler.is_none() && Instant::now() >= retry_at {
                     match build_sampler(mock) {
                         Ok(s) => {
-                            calc.reset_baseline();
+                            continuity.restarted();
                             calc.set_new_counters_start_at_zero(s.counters_start_at_zero());
                             sampler = Some(s);
                             health.started(Instant::now());
@@ -376,15 +432,16 @@ where
                 if let Some(s) = sampler.as_mut() {
                     match s.sample() {
                         Ok(samples) => {
-                            if s.take_reset() {
+                            let source_reset = s.take_reset();
+                            if continuity.needs_reset(s.counter_session(), source_reset) {
                                 calc.reset_baseline();
                                 trend.clear();
                             }
                             let received_at = Instant::now();
                             health.recovered(received_at);
                             backoff = 1;
-                            let times =
-                                sample_times(s.sampled_at(), received_at, SystemTime::now());
+                            let source = continuity.source_time(s.sampled_at(), received_at);
+                            let times = sample_times(source, received_at, SystemTime::now());
                             rates = Some(calc.update(times.source, &samples));
                             let deltas = calc.take_deltas();
                             tracker.push_at(times.observed, &deltas);
@@ -435,41 +492,24 @@ where
                         match open_store(mock) {
                             Ok(s) => {
                                 store = Some(s);
-                                store_error = None;
+                                history.opened(Ok(()));
                             }
-                            Err(e) => set_error(&mut store_error, format!("历史库暂不可用：{e}")),
+                            Err(e) => history.opened(Err(e.to_string())),
                         }
                     }
                     if let Some(s) = store.as_mut() {
-                        let recovery_error = if mock { None } else { recover_pending(s).err() };
-                        match pending.flush(s) {
-                            Ok(()) => match recovery_error {
-                                Some(e) => {
-                                    set_error(&mut store_error, format!("部分历史尚未恢复：{e}"))
-                                }
-                                None => store_error = None,
-                            },
-                            Err(e) => {
-                                set_error(&mut store_error, format!("历史写入失败，将重试：{e}"))
-                            }
-                        }
-                        if let Ok(rows) = s.totals_between(unix_now() - 86400, unix_now() + 60) {
-                            day = rows.iter().fold((0u64, 0u64), |acc, r| {
-                                (acc.0.saturating_add(r.rx), acc.1.saturating_add(r.tx))
-                            });
-                        }
+                        let recovery = if mock { Ok(()) } else { recover_pending(s) };
+                        let wall = unix_now();
+                        let days = retention_days.load(Ordering::Relaxed);
+                        history.run(s, &mut pending, Instant::now(), wall, days, recovery);
                     }
                     last_flush = Instant::now();
                 }
-                if last_prune.elapsed() >= Duration::from_secs(3600) {
-                    if let Some(s) = store.as_mut() {
-                        let days = retention_days.load(Ordering::Relaxed).clamp(1, 365);
-                        if let Err(e) = s.prune_before(unix_now() - days * 86400) {
-                            log_error(&format!("清理历史失败：{e}"));
-                        }
-                    }
+                // In-memory tracker cleanup is independent of retention changes
+                // and database retries, so those cannot amplify its scan cost.
+                if last_sweep.elapsed() >= Duration::from_secs(3600) {
                     tracker.sweep_idle(MAX_SLOTS);
-                    last_prune = Instant::now();
+                    last_sweep = Instant::now();
                 }
 
                 let (total_rx, total_tx) = calc.total_bps();
@@ -497,11 +537,11 @@ where
                     trend: trend.iter().copied().collect(),
                     session_rx,
                     session_tx,
-                    day_rx: day.0,
-                    day_tx: day.1,
+                    day_totals: history.totals(),
+                    day_error: history.totals_error(),
                     error: health.error().map(str::to_owned),
                     mock,
-                    store_error: store_error.clone(),
+                    store_error: history.error(),
                 };
                 *output.lock().unwrap() = Some(snapshot);
                 on_change();
@@ -595,6 +635,247 @@ fn build_sampler(mock: bool) -> Result<Box<dyn Sampler>, SamplerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counter_session(id: u8, sequence: u64) -> Option<CounterSession> {
+        Some(CounterSession {
+            id: [id; 16],
+            sequence,
+            sampled_at_us: Some(sequence * 1_000_000),
+        })
+    }
+
+    #[test]
+    fn reconnect_keeps_the_original_source_anchor_for_rates_and_replayed_frames() {
+        // The first connection was delayed by 900ms. After reconnect the
+        // sampler maps source=2s to local=2.01s instead of the original 2.9s.
+        // Also cover a new sampler object, both immediately and after a 15s stall.
+        for (recreate_sampler, resumed_second) in [(false, 2), (true, 2), (true, 17)] {
+            let start = Instant::now();
+            let mut continuity = CounterContinuity::default();
+            let mut calc = RateCalculator::with_smoothing(1.0);
+            calc.set_new_counters_start_at_zero(true);
+            let feed = |continuity: &mut CounterContinuity,
+                        calc: &mut RateCalculator,
+                        second: u64,
+                        mapped_ms: u64,
+                        source_reset: bool| {
+                let mapped = start + Duration::from_millis(mapped_ms);
+                let reset = continuity.needs_reset(counter_session(1, second), source_reset);
+                if reset {
+                    calc.reset_baseline();
+                }
+                let source = continuity.source_time(Some(mapped), mapped);
+                let times = sample_times(source, mapped, UNIX_EPOCH + Duration::from_secs(1_000));
+                calc.update(
+                    times.source,
+                    &[tm_core::ProcSample::new(1, "app", second * 10_000, 0)],
+                );
+                assert!(times.observed <= mapped);
+                assert!(times.wall <= UNIX_EPOCH + Duration::from_secs(1_000));
+                (reset, times.source)
+            };
+            continuity.restarted();
+            assert!(feed(&mut continuity, &mut calc, 0, 900, true).0);
+            assert!(!feed(&mut continuity, &mut calc, 1, 1_900, false).0);
+            assert_eq!(calc.total_bps(), (10_000.0, 0.0));
+            assert_eq!(calc.take_deltas(), vec![(AppKey::from("app"), 10_000, 0)]);
+            calc.clear_rates();
+            if recreate_sampler {
+                continuity.restarted();
+            }
+            let (reset, resumed_at) = feed(
+                &mut continuity,
+                &mut calc,
+                resumed_second,
+                resumed_second * 1_000 + 10,
+                true,
+            );
+            assert!(!reset);
+            assert_eq!(
+                resumed_at,
+                start + Duration::from_millis(resumed_second * 1_000 + 900)
+            );
+            assert_eq!(calc.total_bps(), (10_000.0, 0.0));
+            assert_eq!(
+                calc.take_deltas(),
+                vec![(AppKey::from("app"), (resumed_second - 1) * 10_000, 0)]
+            );
+            // A replay gets a later arrival/transport anchor but the same source
+            // instant. It cannot advance RateCalculator's retained baseline.
+            let (_, replay_at) = feed(
+                &mut continuity,
+                &mut calc,
+                resumed_second,
+                resumed_second * 1_000 + 500,
+                true,
+            );
+            assert_eq!(replay_at, resumed_at);
+            assert!(calc.take_deltas().is_empty());
+            feed(
+                &mut continuity,
+                &mut calc,
+                resumed_second + 1,
+                (resumed_second + 1) * 1_000 + 10,
+                false,
+            );
+            assert_eq!(calc.total_bps(), (10_000.0, 0.0));
+            assert_eq!(calc.take_deltas(), vec![(AppKey::from("app"), 10_000, 0)]);
+            assert_eq!(calc.session_total(), ((resumed_second + 1) * 10_000, 0));
+        }
+    }
+
+    #[test]
+    fn changed_or_unknown_session_discards_the_previous_source_anchor_with_its_baseline() {
+        for replacement in [counter_session(2, 10), counter_session(1, 0), None] {
+            let start = Instant::now();
+            let mut continuity = CounterContinuity::default();
+            let mut calc = RateCalculator::with_smoothing(1.0);
+            assert!(continuity.needs_reset(counter_session(1, 10), true));
+            let old_anchor = start + Duration::from_millis(900);
+            let source = continuity
+                .source_time(Some(old_anchor), old_anchor)
+                .unwrap();
+            calc.update(source, &[tm_core::ProcSample::new(1, "app", 10_000, 0)]);
+            assert!(!continuity.needs_reset(counter_session(1, 11), false));
+            let previous_at = start + Duration::from_millis(1_900);
+            let source = continuity
+                .source_time(Some(previous_at), previous_at)
+                .unwrap();
+            calc.update(source, &[tm_core::ProcSample::new(1, "app", 20_000, 0)]);
+            assert_eq!(calc.session_total(), (10_000, 0));
+
+            continuity.restarted();
+            assert!(continuity.needs_reset(replacement, true));
+            calc.reset_baseline();
+            let new_anchor = start + Duration::from_millis(2_010);
+            let source = continuity
+                .source_time(Some(new_anchor), new_anchor)
+                .unwrap();
+            assert_eq!(source, new_anchor);
+            calc.update(source, &[tm_core::ProcSample::new(1, "app", 70_000, 0)]);
+            assert!(calc.take_deltas().is_empty());
+            assert_eq!(calc.session_total(), (10_000, 0));
+            let next = replacement.map(|session| CounterSession {
+                sequence: session.sequence + 1,
+                sampled_at_us: session.sampled_at_us.map(|at| at + 1_000_000),
+                ..session
+            });
+            assert!(!continuity.needs_reset(next, false));
+            let next_at = new_anchor + Duration::from_secs(1);
+            let source = continuity.source_time(Some(next_at), next_at).unwrap();
+            assert_eq!(source, next_at);
+            calc.update(source, &[tm_core::ProcSample::new(1, "app", 80_000, 0)]);
+            assert_eq!(calc.total_bps(), (10_000.0, 0.0));
+            assert_eq!(calc.session_total(), (20_000, 0));
+        }
+    }
+
+    #[test]
+    fn same_helper_reconnect_and_sampler_restart_preserve_missing_bytes_without_rate_spike() {
+        for recreate_sampler in [false, true] {
+            let mut continuity = CounterContinuity::default();
+            let mut calc = RateCalculator::with_smoothing(1.0);
+            calc.set_new_counters_start_at_zero(true);
+            let start = Instant::now();
+            continuity.restarted();
+            assert!(continuity.needs_reset(counter_session(1, 1), true));
+            calc.update(start, &[tm_core::ProcSample::new(1, "app", 100, 0)]);
+            assert!(!continuity.needs_reset(counter_session(1, 2), false));
+            calc.update(
+                start + Duration::from_secs(1),
+                &[tm_core::ProcSample::new(1, "app", 1_100, 0)],
+            );
+            assert_eq!(calc.take_deltas(), vec![(AppKey::from("app"), 1_000, 0)]);
+            calc.clear_rates();
+            assert_eq!(calc.total_bps(), (0.0, 0.0));
+            if recreate_sampler {
+                let mut health = SamplerHealth::new(start + Duration::from_secs(1));
+                assert!(health.timed_out(start + Duration::from_secs(16)));
+                continuity.restarted();
+            }
+            assert!(!continuity.needs_reset(counter_session(1, 18), true));
+            calc.update(
+                start + Duration::from_secs(17),
+                &[tm_core::ProcSample::new(1, "app", 17_100, 0)],
+            );
+            assert_eq!(calc.take_deltas(), vec![(AppKey::from("app"), 16_000, 0)]);
+            assert_eq!(calc.session_total(), (17_000, 0));
+            assert_eq!(calc.total_bps(), (1_000.0, 0.0));
+            // Replaying the latest cumulative snapshot cannot add those bytes again.
+            assert!(!continuity.needs_reset(counter_session(1, 18), true));
+            calc.update(
+                start + Duration::from_secs(18),
+                &[tm_core::ProcSample::new(1, "app", 17_100, 0)],
+            );
+            assert!(calc.take_deltas().is_empty());
+            assert_eq!(calc.session_total(), (17_000, 0));
+        }
+    }
+
+    #[test]
+    fn different_or_unknown_helper_reconnect_only_establishes_a_safe_baseline() {
+        for (previous, current) in [
+            (counter_session(1, 10), counter_session(2, 10)),
+            (counter_session(1, 10), counter_session(2, 100)),
+            (None, None),
+            (counter_session(1, 10), None),
+            (None, counter_session(1, 10)),
+        ] {
+            let mut continuity = CounterContinuity::default();
+            let mut calc = RateCalculator::new();
+            calc.set_new_counters_start_at_zero(true);
+            let start = Instant::now();
+            continuity.needs_reset(previous, true);
+            calc.update(start, &[tm_core::ProcSample::new(1, "app", 100, 0)]);
+            calc.update(
+                start + Duration::from_secs(1),
+                &[tm_core::ProcSample::new(1, "app", 200, 0)],
+            );
+            assert_eq!(calc.session_total(), (100, 0));
+            continuity.restarted();
+            assert!(continuity.needs_reset(current, true));
+            calc.reset_baseline();
+            calc.update(
+                start + Duration::from_secs(17),
+                &[tm_core::ProcSample::new(1, "app", 50_000, 0)],
+            );
+            assert!(calc.take_deltas().is_empty());
+            assert_eq!(calc.session_total(), (100, 0));
+            calc.update(
+                start + Duration::from_secs(18),
+                &[tm_core::ProcSample::new(1, "app", 50_300, 0)],
+            );
+            assert_eq!(calc.take_deltas(), vec![(AppKey::from("app"), 300, 0)]);
+            assert_eq!(calc.session_total(), (400, 0));
+        }
+    }
+
+    #[test]
+    fn counter_position_regression_is_never_resumed_even_with_a_matching_session_id() {
+        let original = counter_session(1, 10);
+        for replacement in [
+            counter_session(1, 9),
+            Some(CounterSession {
+                sampled_at_us: Some(0),
+                ..original.unwrap()
+            }),
+            Some(CounterSession {
+                sampled_at_us: None,
+                ..original.unwrap()
+            }),
+        ] {
+            let mut continuity = CounterContinuity::default();
+            continuity.needs_reset(original, false);
+            continuity.restarted();
+            assert!(continuity.needs_reset(replacement, true));
+        }
+        // Legacy sources still work normally while their connection is intact.
+        let mut continuity = CounterContinuity::default();
+        continuity.restarted();
+        assert!(continuity.needs_reset(None, false));
+        assert!(!continuity.needs_reset(None, false));
+        assert!(continuity.needs_reset(None, true));
+    }
 
     #[test]
     fn brief_sampler_stalls_warn_and_clear_on_the_next_successful_frame() {

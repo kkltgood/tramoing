@@ -17,6 +17,10 @@ if (-not $MakeNsis) {
 }
 if (-not $MakeNsis) { throw 'NSIS 3 is required to verify the upgrade flow.' }
 
+# The same release/manual verification entry point also verifies real reversible
+# file swaps. This fixture never registers helpers or changes installation keys.
+& (Join-Path $PSScriptRoot 'verify-windows-transaction.ps1') -MakeNsis $MakeNsis
+
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $testId = [guid]::NewGuid().ToString('N')
 $testRoot = Join-Path $repository "target\upgrade-test-$testId"

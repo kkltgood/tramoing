@@ -80,6 +80,7 @@ impl Aggregator {
             seq: self.seq,
             procs,
             sampled_at_us: None,
+            session_id: None,
         }
     }
 
@@ -165,6 +166,7 @@ impl AppAccumulator {
         Frame {
             seq: self.seq,
             sampled_at_us: deltas.sampled_at_us,
+            session_id: deltas.session_id,
             procs: self
                 .apps
                 .iter()
@@ -225,10 +227,14 @@ mod tests {
                     }
                 })
                 .collect();
-            let frame = apps.update(Frame::new(batch, entries));
+            let mut deltas = Frame::new(batch, entries);
+            deltas.sampled_at_us = Some(batch * 1_000_000);
+            deltas.session_id = Some([42; 16]);
+            let frame = apps.update(deltas);
             let encoded = frame.encode().unwrap();
             assert!(encoded.len() <= MAX_FRAME_BYTES);
             assert_eq!(Frame::decode(&encoded).unwrap(), frame);
+            assert_eq!(frame.session_id, Some([42; 16]));
             assert_eq!(frame.procs.iter().map(|p| p.rx).sum::<u64>(), expected);
             assert!(frame.procs.iter().any(|p| p.name == OVERFLOW_NAME));
             assert!(frame

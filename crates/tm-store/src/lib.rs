@@ -98,6 +98,49 @@ impl Aggregate<i64, i64> for SaturatingSum {
     }
 }
 
+/// Match the existing per-app i64 saturation followed by a u64 total, without
+/// SQLite's GROUP BY / ORDER BY temporary trees. Borrow each row's app key and
+/// allocate only once per distinct app; memory is independent of minute count.
+struct TrafficTotal;
+type AppSums = HashMap<String, (i64, i64)>;
+
+impl Aggregate<AppSums, [u8; 16]> for TrafficTotal {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<AppSums> {
+        Ok(HashMap::new())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, sums: &mut AppSums) -> rusqlite::Result<()> {
+        let app = ctx.get_raw(0).as_str()?;
+        let rx = ctx.get::<i64>(1)?.max(0);
+        let tx = ctx.get::<i64>(2)?.max(0);
+        if let Some(total) = sums.get_mut(app) {
+            total.0 = total.0.saturating_add(rx);
+            total.1 = total.1.saturating_add(tx);
+        } else {
+            sums.insert(app.to_owned(), (rx, tx));
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, _: &mut Context<'_>, sums: Option<AppSums>) -> rusqlite::Result<[u8; 16]> {
+        let (rx, tx) = sums
+            .unwrap_or_default()
+            .into_values()
+            .fold((0u64, 0u64), |total, app| {
+                (
+                    total.0.saturating_add(app.0 as u64),
+                    total.1.saturating_add(app.1 as u64),
+                )
+            });
+        // SQLite INTEGER cannot represent all u64 values. This private fixed
+        // width result keeps both directions exact without converting to REAL.
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&rx.to_le_bytes());
+        bytes[8..].copy_from_slice(&tx.to_le_bytes());
+        Ok(bytes)
+    }
+}
+
 impl Store {
     fn from_connection(conn: Connection) -> Result<Self, StoreError> {
         conn.create_aggregate_function(
@@ -105,6 +148,12 @@ impl Store {
             1,
             FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             SaturatingSum,
+        )?;
+        conn.create_aggregate_function(
+            "tm_traffic_total",
+            3,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            TrafficTotal,
         )?;
         Ok(Self { conn })
     }
@@ -225,6 +274,16 @@ impl Store {
         Ok(rows)
     }
 
+    /// Whether any stored minute falls in `[from, to)`. Uses the minute index
+    /// and stops at the first match instead of grouping or summing the range.
+    pub fn has_samples_between(&self, from: i64, to: i64) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM samples WHERE minute >= ?1 AND minute < ?2)",
+            params![from, to],
+            |row| row.get(0),
+        )?)
+    }
+
     /// 一段时间内按应用汇总，按总量降序。
     /// 单方向累计超过 SQLite INTEGER 上限时饱和为 i64::MAX。
     pub fn totals_between(&self, from: i64, to: i64) -> Result<Vec<AppTotal>, StoreError> {
@@ -247,6 +306,22 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Download/upload bytes for minute timestamps in `[from, to)`; empty ranges
+    /// return `(0, 0)`. Matches folding `totals_between` with u64 saturating adds:
+    /// each app/direction first saturates at i64::MAX, then all apps at u64::MAX.
+    /// Legacy REAL values keep SQLite's INTEGER cast and negative values count as zero.
+    pub fn total_between(&self, from: i64, to: i64) -> Result<(u64, u64), StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            r#"SELECT tm_traffic_total(app, CAST(rx AS INTEGER), CAST(tx AS INTEGER))
+               FROM samples WHERE minute >= ?1 AND minute < ?2"#,
+        )?;
+        let bytes: [u8; 16] = stmt.query_row(params![from, to], |row| row.get(0))?;
+        Ok((
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+        ))
     }
 
     /// 按桶聚合总量，用来画曲线。`bucket_secs` 例如 60（1 小时视图）或 3600（24 小时视图）。
@@ -497,6 +572,8 @@ mod tests {
                 .unwrap();
             let reader = Store::open_read_only(&db).unwrap();
             assert_eq!(reader.totals_between(0, 120).unwrap()[0].rx, 123);
+            assert_eq!(reader.total_between(0, 120).unwrap(), (123, 7));
+            assert!(reader.has_samples_between(0, 120).unwrap());
             assert_eq!(reader.export_csv(0, 120, &csv).unwrap(), 1);
             assert!(std::fs::read_to_string(&csv).unwrap().contains(",123,7"));
             assert!(reader.conn.execute("DELETE FROM samples", []).is_err());
@@ -576,6 +653,84 @@ mod tests {
         let totals = s.totals_between(now as i64 - 60, now as i64 + 120).unwrap();
         assert_eq!(totals.len(), 1);
         assert_eq!(totals[0].rx, 300, "同一分钟应累加而不是覆盖");
+    }
+
+    #[test]
+    fn total_between_respects_minute_bounds_and_empty_ranges() {
+        let mut store = Store::open_memory().unwrap();
+        assert_eq!(store.total_between(0, 300).unwrap(), (0, 0));
+        assert!(!store.has_samples_between(0, 300).unwrap());
+        store
+            .add_deltas(at(59), &[(app("before"), 1000, 1000)])
+            .unwrap();
+        store
+            .add_deltas(at(60), &[(app("a"), 10, 20), (app("b"), 30, 40)])
+            .unwrap();
+        store.add_deltas(at(119), &[(app("a"), 1, 2)]).unwrap();
+        store
+            .add_deltas(at(120), &[(app("after"), 2000, 2000)])
+            .unwrap();
+        assert_eq!(store.total_between(60, 120).unwrap(), (41, 62));
+        assert_eq!(store.total_between(61, 120).unwrap(), (0, 0));
+        assert_eq!(store.total_between(120, 120).unwrap(), (0, 0));
+        assert_eq!(store.total_between(120, 60).unwrap(), (0, 0));
+        assert_eq!(store.total_between(120, 121).unwrap(), (2000, 2000));
+        assert!(store.has_samples_between(60, 120).unwrap());
+        assert!(!store.has_samples_between(61, 120).unwrap());
+        assert!(!store.has_samples_between(120, 120).unwrap());
+        assert!(!store.has_samples_between(120, 60).unwrap());
+        assert!(store.has_samples_between(120, 121).unwrap());
+    }
+
+    #[test]
+    fn total_between_preserves_per_app_caps_and_unsigned_cross_app_sums() {
+        let mut store = Store::open_memory().unwrap();
+        let limit = i64::MAX as u64;
+        store
+            .add_deltas(at(60), &[(app("a"), limit, 2), (app("b"), 4, limit)])
+            .unwrap();
+        store.add_deltas(at(120), &[(app("a"), 10, 3)]).unwrap();
+        // A raw global sum would overcount a's saturated download total by 10;
+        // a global signed sum would undercount the valid totals above i64::MAX.
+        assert_eq!(store.total_between(0, 180).unwrap(), (limit + 4, limit + 5));
+        store
+            .add_deltas(at(60), &[(app("c"), limit, limit)])
+            .unwrap();
+        assert_eq!(store.total_between(0, 180).unwrap(), (u64::MAX, u64::MAX));
+        let existing =
+            store
+                .totals_between(0, 180)
+                .unwrap()
+                .iter()
+                .fold((0u64, 0u64), |total, row| {
+                    (
+                        total.0.saturating_add(row.rx),
+                        total.1.saturating_add(row.tx),
+                    )
+                });
+        assert_eq!(store.total_between(0, 180).unwrap(), existing);
+    }
+
+    #[test]
+    fn total_between_handles_legacy_values_without_losing_integer_precision() {
+        let store = Store::open_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO samples VALUES
+                    (60, 'overflow', 9223372036854775807 + 1, -100),
+                    (120, 'overflow', 50, 1.75),
+                    (60, 'fractional', 7.75, 9007199254740993),
+                    (120, 'fractional', -5, 2);",
+            )
+            .unwrap();
+        assert_eq!(
+            store.total_between(0, 180).unwrap(),
+            (i64::MAX as u64 + 7, (1u64 << 53) + 4)
+        );
+        store.conn.execute("DROP TABLE samples", []).unwrap();
+        assert!(store.total_between(0, 180).is_err());
+        assert!(store.has_samples_between(0, 180).is_err());
     }
 
     #[test]

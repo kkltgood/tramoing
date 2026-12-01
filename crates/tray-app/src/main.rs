@@ -174,7 +174,7 @@ fn run(args: &[String]) -> eframe::Result<()> {
         std::env::set_var("TM_FORCE_UPDATE", "1");
         std::env::set_var("TM_SHOW_ON_START", "1");
     }
-    // 无界面导出，方便脚本或定时任务调用：tramoing --export
+    // 无界面导出：tramoing --export [--range 24h|7d|30d|all]
     if args.iter().any(|a| a == "--export") {
         if let Err(error) = tm_store::prepare_data_dir() {
             log::error!(target: "tramoing::migration", "导入旧数据失败：{error}");
@@ -187,8 +187,16 @@ fn run(args: &[String]) -> eframe::Result<()> {
         }
         // Resolve after migration, so an existing user's saved language applies.
         let lang = i18n::resolve(settings::Settings::load().lang);
-        let result = app::export_history_csv();
-        let message = app::export_message(&result, lang);
+        let range = match export::parse_range_argument(args) {
+            Ok(range) => range,
+            Err(error) => {
+                eprintln!("{}", error.message(lang));
+                std::process::exit(2);
+            }
+        };
+        let request = range.capture();
+        let result = export::export_history_csv(request);
+        let message = export::export_message(&result, lang);
         if result.is_ok() {
             println!("{message}");
         } else {

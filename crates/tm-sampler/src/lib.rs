@@ -10,6 +10,15 @@ use std::time::{Duration, Instant};
 
 use tm_core::{AppKey, ConnectionReport, ProcSample};
 
+/// Identity and position of a cumulative counter stream, independent of its transport.
+/// A new producer run must use a new ID; IDs must not be derived from a reusable PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterSession {
+    pub id: [u8; 16],
+    pub sequence: u64,
+    pub sampled_at_us: Option<u64>,
+}
+
 /// 采样失败的原因。刻意做得很薄，避免为一个内部错误引入 anyhow。
 #[derive(Debug)]
 pub enum SamplerError {
@@ -73,7 +82,15 @@ pub trait Sampler: Send {
         false
     }
 
-    /// 计数器来源重启后只建立一次新基线，避免把旧助手历史当成新流量。
+    /// Session of the most recently successful sample. Matching IDs permit the
+    /// engine to retain its baseline when only the connection/sampler is rebuilt.
+    /// Sources without an explicit producer identity must keep returning None.
+    fn counter_session(&self) -> Option<CounterSession> {
+        None
+    }
+
+    /// 来源或连接重建后的保守基线请求。只有 counter_session 能证明仍是
+    /// 同一条未回退的累计流时，引擎才可保留旧基线并补记断连增量。
     fn take_reset(&mut self) -> bool {
         false
     }

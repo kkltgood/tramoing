@@ -5,6 +5,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tm_core::temperature::Temperatures;
 
+const START_RETRY: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub cpu: Option<f64>,
@@ -33,12 +35,6 @@ impl Worker {
         let _ = self.command.send(Command::Stop);
     }
 
-    fn detach(mut self) {
-        // Drop still sends Stop, but must not join a sensor query on the UI.
-        self.request_stop();
-        self.thread.take();
-    }
-
     fn spawn(
         interval: Duration,
         mut sample: impl FnMut() -> Reading + Send + 'static,
@@ -52,7 +48,8 @@ impl Worker {
             .spawn(move || {
                 let mut interval = interval;
                 let publish = |sample: &mut dyn FnMut() -> Reading| {
-                    *output.lock().unwrap() = Some(sample());
+                    let reading = sample();
+                    *output.lock().unwrap() = Some(reading);
                     wake();
                 };
                 publish(&mut sample);
@@ -83,19 +80,29 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.request_stop();
         if let Some(worker) = self.thread.take() {
-            let _ = worker.join();
+            // Native sampling and its destructors can block. Only reap a thread
+            // that has already exited; dropping a live handle detaches it.
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Configuration {
+    interval: Duration,
+    temperatures: bool,
 }
 
 pub struct Monitor {
     worker: Option<Worker>,
     retiring: Option<Worker>,
-    nonblocking_stop: bool,
-    interval: Duration,
+    requested: Option<Configuration>,
+    active: Configuration,
+    retry_at: Option<Instant>,
     wake: Arc<dyn Fn() + Send + Sync>,
     pub error: Option<String>,
-    temperatures: bool,
 }
 
 impl Monitor {
@@ -103,23 +110,26 @@ impl Monitor {
         Self {
             worker: None,
             retiring: None,
-            nonblocking_stop: false,
-            interval: Duration::from_secs(2),
+            requested: None,
+            active: Configuration {
+                interval: Duration::from_secs(2),
+                temperatures: false,
+            },
+            retry_at: None,
             wake: Arc::new(wake),
             error: None,
-            temperatures: false,
         }
     }
 
+    /// Apply the latest settings without waiting for an in-flight native query.
     pub fn configure(&mut self, enabled: bool, seconds: u64, temperatures: bool) {
-        self.configure_with(enabled, seconds, temperatures, false, Self::spawn_worker);
+        self.configure_with(enabled, seconds, temperatures, Self::spawn_worker);
     }
 
-    /// Opt-in UI lifecycle: retire an in-flight query without waiting for it.
-    /// Call again to start the latest configuration after that worker exits.
-    #[cfg(any(windows, test))]
-    pub fn configure_nonblocking(&mut self, enabled: bool, seconds: u64, temperatures: bool) {
-        self.configure_with(enabled, seconds, temperatures, true, Self::spawn_worker);
+    /// Advance pending restarts from the UI heartbeat, including while hidden.
+    /// The desired settings are retained while the previous worker is retiring.
+    pub fn poll(&mut self) {
+        self.poll_with(Self::spawn_worker);
     }
 
     fn configure_with(
@@ -127,59 +137,76 @@ impl Monitor {
         enabled: bool,
         seconds: u64,
         temperatures: bool,
-        nonblocking: bool,
         spawn: impl FnOnce(Duration, bool, Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Worker>,
     ) {
-        // Once selected, this mode also applies to Drop and any later configure.
-        // The default taskbar monitor keeps its existing synchronous lifecycle.
-        self.nonblocking_stop |= nonblocking;
-        if self.nonblocking_stop {
-            if self.worker.as_ref().is_some_and(|worker| {
-                !enabled || self.temperatures != temperatures || worker.is_finished()
-            }) {
-                debug_assert!(self.retiring.is_none());
-                let worker = self.worker.take().unwrap();
-                worker.request_stop();
-                self.retiring = Some(worker);
-            }
-            if self.retiring.as_ref().is_some_and(Worker::is_finished) {
-                self.retiring = None;
-            }
+        let requested = enabled.then_some(Configuration {
+            interval: Duration::from_secs(match seconds {
+                1 | 2 | 5 => seconds,
+                _ => 2,
+            }),
+            temperatures,
+        });
+        if self.requested != requested {
+            self.requested = requested;
+            self.retry_at = None;
         }
-        if !enabled {
-            self.worker = None;
+        self.poll_with(spawn);
+    }
+
+    fn poll_with(
+        &mut self,
+        spawn: impl FnOnce(Duration, bool, Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Worker>,
+    ) {
+        if self.worker.as_ref().is_some_and(|worker| {
+            self.requested
+                .is_none_or(|config| self.active.temperatures != config.temperatures)
+                || worker.is_finished()
+        }) {
+            debug_assert!(self.retiring.is_none());
+            let worker = self.worker.take().unwrap();
+            worker.request_stop();
+            self.retiring = Some(worker);
+        }
+        if self.retiring.as_ref().is_some_and(Worker::is_finished) {
+            self.retiring = None;
+        }
+        let Some(requested) = self.requested else {
             self.error = None;
             return;
-        }
+        };
         // At most one active or retiring sampler. Rapid toggles cannot build
         // a backlog of native queries or start a second WMI fallback process.
         if self.retiring.is_some() {
             return;
         }
-        let interval = Duration::from_secs(match seconds {
-            1 | 2 | 5 => seconds,
-            _ => 2,
-        });
-        if self.temperatures != temperatures {
-            self.worker = None;
-            self.temperatures = temperatures;
-        }
         if let Some(worker) = &self.worker {
-            if self.interval != interval {
-                let _ = worker.command.send(Command::Interval(interval));
-                self.interval = interval;
+            if self.active.interval != requested.interval {
+                let _ = worker.command.send(Command::Interval(requested.interval));
+                self.active.interval = requested.interval;
             }
             return;
         }
-        self.interval = interval;
-        match spawn(interval, temperatures, self.wake.clone()) {
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        match spawn(
+            requested.interval,
+            requested.temperatures,
+            self.wake.clone(),
+        ) {
             Ok(worker) => {
+                self.active = requested;
                 self.worker = Some(worker);
                 self.error = None;
+                self.retry_at = None;
             }
             Err(error) => {
-                log::warn!(target: "tramoing::performance", "{error}");
-                self.error = Some(error.to_string());
+                let error = error.to_string();
+                if self.error.as_deref() != Some(error.as_str()) {
+                    log::warn!(target: "tramoing::performance", "{error}");
+                }
+                self.error = Some(error);
+                self.retry_at = Some(Instant::now() + START_RETRY);
             }
         }
     }
@@ -190,13 +217,10 @@ impl Monitor {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Worker> {
         #[cfg(target_os = "macos")]
-        let mut cpu = tm_macos::utilization::CpuSampler::default();
+        let mut cpu = None;
         #[cfg(windows)]
-        let mut native = tm_windows::utilization::Sampler::default();
-        #[cfg(target_os = "macos")]
-        let mut thermal = temperatures.then(tm_macos::temperature::Sampler::default);
-        #[cfg(windows)]
-        let mut thermal = temperatures.then(tm_windows::temperature::Sampler::default);
+        let mut native = None;
+        let mut thermal = None;
         let mut last_source = String::new();
         let mock = std::env::var_os("TM_FORCE_MOCK").is_some();
         let started = Instant::now();
@@ -212,11 +236,17 @@ impl Monitor {
                 } else {
                     #[cfg(target_os = "macos")]
                     {
-                        (cpu.sample(), tm_macos::utilization::gpu_percent())
+                        (
+                            cpu.get_or_insert_with(tm_macos::utilization::CpuSampler::default)
+                                .sample(),
+                            tm_macos::utilization::gpu_percent(),
+                        )
                     }
                     #[cfg(windows)]
                     {
-                        native.sample()
+                        native
+                            .get_or_insert_with(tm_windows::utilization::Sampler::default)
+                            .sample()
                     }
                 };
                 let temperatures = if !temperatures {
@@ -229,7 +259,15 @@ impl Monitor {
                         ..Default::default()
                     }
                 } else {
-                    thermal.as_mut().unwrap().sample()
+                    // Construct native providers on this worker too: even an
+                    // initial probe must not delay the settings click.
+                    #[cfg(target_os = "macos")]
+                    let thermal =
+                        thermal.get_or_insert_with(tm_macos::temperature::Sampler::default);
+                    #[cfg(windows)]
+                    let thermal =
+                        thermal.get_or_insert_with(tm_windows::temperature::Sampler::default);
+                    thermal.sample()
                 };
                 if !temperatures.source.is_empty() && temperatures.source != last_source {
                     log::info!(target: "tramoing::temperature", "{}", temperatures.source);
@@ -251,25 +289,9 @@ impl Monitor {
         if worker.is_finished() {
             return None;
         }
-        worker
-            .latest
-            .lock()
-            .unwrap()
-            .clone()
-            .filter(|reading| reading.at.elapsed() <= self.interval * 3 + Duration::from_secs(2))
-    }
-}
-
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        if self.nonblocking_stop {
-            if let Some(worker) = self.worker.take() {
-                worker.detach();
-            }
-            if let Some(worker) = self.retiring.take() {
-                worker.detach();
-            }
-        }
+        worker.latest.lock().unwrap().clone().filter(|reading| {
+            reading.at.elapsed() <= self.active.interval * 3 + Duration::from_secs(2)
+        })
     }
 }
 
@@ -351,12 +373,12 @@ mod tests {
     }
 
     #[test]
-    fn overlay_stop_is_immediate_and_rapid_toggles_wait_for_one_retiring_worker() {
+    fn default_monitor_stops_immediately_and_poll_starts_only_the_latest_configuration() {
         let (entered, entries) = mpsc::channel();
         let (release, releases) = mpsc::channel();
         let (finished, finishes) = mpsc::channel();
         let mut monitor = Monitor::new(|| {});
-        monitor.configure_with(true, 1, true, true, move |_, _, _| {
+        monitor.configure_with(true, 1, true, move |_, _, _| {
             Ok(blocked_worker(entered, releases, finished))
         });
         entries.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -365,19 +387,23 @@ mod tests {
         assert_eq!(monitor.reading().unwrap().cpu, Some(9.0));
 
         let before = Instant::now();
-        monitor.configure_nonblocking(false, 1, false);
+        monitor.configure(false, 1, false);
         assert!(before.elapsed() < Duration::from_secs(1));
         assert!(monitor.reading().is_none());
         assert!(monitor.worker.is_none());
         assert!(!monitor.retiring.as_ref().unwrap().is_finished());
         for i in 0..100 {
-            monitor.configure_with(i % 2 == 0, 2, i % 3 == 0, true, |_, _, _| {
+            monitor.configure_with(i % 2 == 0, 2, i % 3 == 0, |_, _, _| {
                 panic!("a retiring sampler must prevent every replacement")
             });
+            monitor.poll_with(|_, _, _| panic!("poll must also wait for retirement"));
             assert!(monitor.reading().is_none());
             assert!(monitor.worker.is_none());
             assert!(monitor.retiring.is_some());
         }
+        monitor.configure_with(true, 5, false, |_, _, _| {
+            panic!("the last configuration must wait for retirement too")
+        });
 
         release.send(()).unwrap();
         finishes.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -385,7 +411,8 @@ mod tests {
         // A final publish by the old worker cannot restore its visible reading.
         assert!(monitor.reading().is_none());
         let (published, publications) = mpsc::channel();
-        monitor.configure_with(true, 5, false, true, move |interval, temperatures, _| {
+        // No new configure call is required once the original worker exits.
+        monitor.poll_with(move |interval, temperatures, _| {
             assert_eq!(interval, Duration::from_secs(5));
             assert!(!temperatures);
             Worker::spawn(
@@ -399,31 +426,29 @@ mod tests {
         publications.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(monitor.retiring.is_none());
         assert_eq!(monitor.reading().unwrap().cpu, Some(42.0));
-        assert_eq!(monitor.interval, Duration::from_secs(5));
-        assert!(!monitor.temperatures);
-        monitor.configure_nonblocking(false, 5, false);
+        assert_eq!(monitor.active.interval, Duration::from_secs(5));
+        assert!(!monitor.active.temperatures);
+        monitor.configure(false, 5, false);
         if let Some(worker) = &monitor.retiring {
             wait_finished(worker);
         }
     }
 
     #[test]
-    fn overlay_temperature_change_and_drop_do_not_wait_for_inflight_query() {
+    fn default_monitor_temperature_change_and_drop_do_not_wait_for_inflight_query() {
         // Cover both active and already-retiring workers at final UI teardown.
         for change_temperature in [false, true] {
             let (entered, entries) = mpsc::channel();
             let (release, releases) = mpsc::channel();
             let (finished, finishes) = mpsc::channel();
             let mut monitor = Monitor::new(|| {});
-            monitor.configure_with(true, 1, true, true, move |_, _, _| {
+            monitor.configure_with(true, 1, true, move |_, _, _| {
                 Ok(blocked_worker(entered, releases, finished))
             });
             entries.recv_timeout(Duration::from_secs(2)).unwrap();
             let before = Instant::now();
             if change_temperature {
-                monitor.configure_with(true, 1, false, true, |_, _, _| {
-                    panic!("temperature change must wait for the prior sampler")
-                });
+                monitor.configure(true, 1, false);
                 assert!(monitor.worker.is_none());
                 assert!(monitor.retiring.is_some());
                 assert!(monitor.reading().is_none());
@@ -438,25 +463,81 @@ mod tests {
     }
 
     #[test]
-    fn overlay_restarts_a_finished_worker_without_affecting_default_mode() {
-        for nonblocking in [false, true] {
-            let mut monitor = Monitor::new(|| {});
-            monitor.configure_with(true, 1, false, nonblocking, |_, _, wake| {
-                Worker::spawn(Duration::from_secs(5), || test_reading(1.0), wake)
-            });
-            let worker = monitor.worker.as_ref().unwrap();
-            worker.request_stop();
-            wait_finished(worker);
-            let mut restarted = false;
-            monitor.configure_with(true, 1, false, nonblocking, |_, _, wake| {
-                restarted = true;
-                Worker::spawn(Duration::from_secs(5), || test_reading(2.0), wake)
-            });
-            assert_eq!(restarted, nonblocking);
-            assert!(monitor.retiring.is_none());
-            monitor.worker.as_ref().unwrap().request_stop();
-            wait_finished(monitor.worker.as_ref().unwrap());
+    fn default_monitor_poll_restarts_a_finished_worker() {
+        let mut monitor = Monitor::new(|| {});
+        monitor.configure_with(true, 1, false, |_, _, wake| {
+            Worker::spawn(Duration::from_secs(5), || test_reading(1.0), wake)
+        });
+        let worker = monitor.worker.as_ref().unwrap();
+        worker.request_stop();
+        wait_finished(worker);
+        let mut restarted = false;
+        monitor.poll_with(|_, _, wake| {
+            restarted = true;
+            Worker::spawn(Duration::from_secs(5), || test_reading(2.0), wake)
+        });
+        assert!(restarted);
+        assert!(monitor.retiring.is_none());
+        monitor.worker.as_ref().unwrap().request_stop();
+        wait_finished(monitor.worker.as_ref().unwrap());
+    }
+
+    #[test]
+    fn default_monitor_disabled_while_retiring_does_not_restart_after_exit() {
+        let (entered, entries) = mpsc::channel();
+        let (release, releases) = mpsc::channel();
+        let (finished, finishes) = mpsc::channel();
+        let mut monitor = Monitor::new(|| {});
+        monitor.configure_with(true, 1, true, move |_, _, _| {
+            Ok(blocked_worker(entered, releases, finished))
+        });
+        entries.recv_timeout(Duration::from_secs(2)).unwrap();
+        monitor.configure(false, 1, false);
+        monitor.configure(true, 5, true);
+        monitor.configure(false, 2, false);
+        release.send(()).unwrap();
+        finishes.recv_timeout(Duration::from_secs(2)).unwrap();
+        wait_finished(monitor.retiring.as_ref().unwrap());
+        monitor.poll_with(|_, _, _| panic!("disabled monitor must remain stopped"));
+        assert!(monitor.worker.is_none());
+        assert!(monitor.retiring.is_none());
+        assert!(monitor.reading().is_none());
+    }
+
+    #[test]
+    fn startup_failures_are_throttled_until_retry_or_changed_settings() {
+        fn fail(_: Duration, _: bool, _: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Worker> {
+            Err(std::io::Error::other("thread creation unavailable"))
         }
+        let mut monitor = Monitor::new(|| {});
+        monitor.configure_with(true, 1, false, fail);
+        assert_eq!(
+            monitor.error.as_deref(),
+            Some("thread creation unavailable")
+        );
+        for _ in 0..100 {
+            monitor.poll_with(|_, _, _| panic!("poll must respect the retry deadline"));
+            monitor.configure_with(true, 1, false, |_, _, _| {
+                panic!("unchanged overlay settings must respect the retry deadline")
+            });
+        }
+        monitor.retry_at = Some(Instant::now());
+        let mut retried = false;
+        monitor.poll_with(|interval, temperatures, wake| {
+            retried = true;
+            fail(interval, temperatures, wake)
+        });
+        assert!(retried);
+        monitor.configure_with(true, 5, true, |interval, temperatures, wake| {
+            assert_eq!(interval, Duration::from_secs(5));
+            assert!(temperatures);
+            Worker::spawn(interval, || test_reading(1.0), wake)
+        });
+        assert!(monitor.worker.is_some());
+        assert!(monitor.error.is_none());
+        assert!(monitor.retry_at.is_none());
+        monitor.worker.as_ref().unwrap().request_stop();
+        wait_finished(monitor.worker.as_ref().unwrap());
     }
 
     #[test]

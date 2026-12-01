@@ -454,7 +454,7 @@ impl App {
                 Ok(None) => UpdateCheckResult::Latest,
                 Err(error) => UpdateCheckResult::Failed(error),
             };
-            self.settings.save();
+            self.save_settings();
         }
     }
 

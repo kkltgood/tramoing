@@ -1,6 +1,7 @@
 //! 托盘弹窗主体：状态栏图标 + 无边框弹出面板。
 
 mod connections_ui;
+mod export_ui;
 #[cfg(windows)]
 mod game_overlay_ui;
 #[cfg(any(windows, test))]
@@ -27,6 +28,7 @@ type TrayHandle = tray_icon::TrayIcon;
 
 use crate::autostart;
 use crate::engine::{self, Snapshot};
+use crate::export::{export_history_csv, export_message, ExportRange, ExportedHistory};
 use crate::icon;
 use crate::icons::{self, IconSet};
 use crate::settings::{LangMode, Settings, ThemeMode};
@@ -311,6 +313,7 @@ pub struct App {
     launch_at_login: bool,
     /// 用户设置（`settings.conf`）
     settings: Settings,
+    settings_save: crate::settings::persistence::SaveState,
     #[cfg(windows)]
     network_access: crate::network_access::NetworkAccess,
     #[cfg(windows)]
@@ -537,6 +540,7 @@ impl App {
             #[cfg(not(target_os = "macos"))]
             tray_build_at: Instant::now(),
             icons,
+            settings_save: crate::settings::persistence::SaveState::default(),
             launch_at_login: autostart::is_enabled(),
             view: if std::env::var("TM_VIEW")
                 .map(|v| v == "settings")
@@ -748,7 +752,7 @@ impl App {
         // 先落盘再发请求：查的过程中进程被关掉，下次启动不该立刻再来一次。
         self.settings.last_check = unix_now();
         self.settings.last_check_result = crate::settings::UpdateCheckResult::Pending;
-        self.settings.save();
+        self.save_settings();
         self.update.check();
         self.record_update_check_result();
     }
@@ -1334,20 +1338,21 @@ impl App {
             }
         }
     }
-
-    fn session(&self) -> (u64, u64) {
-        self.latest
-            .as_ref()
-            .map(|s| (s.session_rx, s.session_tx))
-            .unwrap_or((0, 0))
-    }
 }
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(windows)]
+        if std::mem::take(&mut self.overlay_settings_pending) {
+            self.settings_save.request();
+        }
+        self.settings_save
+            .flush(&self.settings, Instant::now(), true);
+        if let Some(error) = self.settings_save.error() {
+            log::error!(target: "tramoing::settings", "退出时设置仍未保存：{error}");
+        }
+        #[cfg(windows)]
         {
-            self.flush_overlay_settings(false, true);
             self.game_overlay.shutdown();
         }
         // Remove native status items while the UI thread and its windows are
@@ -1386,6 +1391,8 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.sync_tray_theme();
         self.drain_engine();
+        #[cfg(any(target_os = "macos", windows))]
+        self.performance.poll();
         #[cfg(windows)]
         self.sync_game_overlay(ctx);
         #[cfg(windows)]
@@ -1596,7 +1603,7 @@ impl eframe::App for App {
                 TrayEvent::BadgeReordered { order } => {
                     if self.settings.taskbar_order != order {
                         self.settings.taskbar_order = order;
-                        self.settings.save();
+                        self.save_settings();
                     }
                 }
             }
@@ -1632,6 +1639,16 @@ impl eframe::App for App {
         // single save. Keyboard edits and ordinary toggles commit immediately.
         #[cfg(windows)]
         self.flush_overlay_settings(ctx.input(|input| input.pointer.any_down()), !self.visible);
+        // Keep retrying even when the panel is closed. During an overlay drag,
+        // defer disk writes until its final value is ready to commit.
+        #[cfg(windows)]
+        let defer_settings = self.overlay_settings_pending && ctx.input(|i| i.pointer.any_down());
+        #[cfg(not(windows))]
+        let defer_settings = false;
+        if !defer_settings {
+            self.settings_save
+                .flush(&self.settings, Instant::now(), false);
+        }
         self.rx.connections.select(
             (self.visible && self.view == View::Connections)
                 .then(|| self.connection_app.clone())
@@ -1743,7 +1760,7 @@ impl App {
                 let exists = self.settings.is_pinned(&path);
                 if !exists {
                     self.settings.toggle_pin(&path);
-                    self.settings.save();
+                    self.save_settings();
                 }
                 self.next_list_scroll = Some(0.0);
                 self.toast = Some((
@@ -2755,12 +2772,7 @@ impl App {
 
     /// 设置改动后立刻生效并落盘。
     fn apply_settings(&mut self, ctx: &egui::Context) {
-        self.settings.save();
-        #[cfg(windows)]
-        {
-            // This full settings write includes any earlier overlay changes.
-            self.overlay_settings_pending = false;
-        }
+        self.save_settings();
         ctx.set_theme(theme_pref(self.settings.theme));
         self.lang = crate::i18n::resolve(self.settings.lang);
         self.retention
@@ -2788,24 +2800,23 @@ impl App {
     #[cfg(windows)]
     fn flush_overlay_settings(&mut self, pointer_down: bool, force: bool) {
         if take_overlay_settings_save(&mut self.overlay_settings_pending, pointer_down, force) {
-            self.settings.save();
+            // Transfer the drag's pending write to the shared retry state.
+            self.save_settings();
         }
     }
 
+    fn save_settings(&mut self) {
+        self.settings_save.request();
+        #[cfg(windows)]
+        {
+            // This full-settings request also includes earlier overlay edits.
+            self.overlay_settings_pending = false;
+        }
+        self.settings_save
+            .flush(&self.settings, Instant::now(), false);
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette, lang: Lang) {
-        // 优先显示历史库里的 24 小时合计；库还没写进数据时退回本次运行
-        let (day_rx, day_tx) = self
-            .latest
-            .as_ref()
-            .map(|s| (s.day_rx, s.day_tx))
-            .unwrap_or((0, 0));
-        let (srx, stx) = self.session();
-        let has_day = day_rx > 0 || day_tx > 0;
-        let (rx, tx) = if has_day {
-            (day_rx, day_tx)
-        } else {
-            (srx, stx)
-        };
         let mut open_settings = false;
         ui.horizontal(|ui| {
             ui.set_height(30.0);
@@ -2824,20 +2835,18 @@ impl App {
                 }
                 ui.add_space(4.0);
                 // 第一帧数据还没到时整块省略：写「本次 0 B」既不准确也没意义
-                if self.latest.is_some() {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            if has_day {
-                                lang.t("ui.24h")
-                            } else {
-                                lang.t("ui.session")
-                            },
-                            format_bytes(rx.saturating_add(tx))
-                        ))
-                        .size(12.0)
-                        .color(p.subtext),
+                if let Some(snapshot) = &self.latest {
+                    let (label, bytes) = history_summary(snapshot);
+                    let response = ui.label(
+                        RichText::new(format!("{} {}", lang.t(label), format_bytes(bytes)))
+                            .size(12.0)
+                            .color(p.subtext),
                     );
+                    if let Some(error) = &snapshot.day_error {
+                        response.on_hover_text(
+                            lang.format("errors.history_failed", &[("error", error)]),
+                        );
+                    }
                 }
             });
         });
@@ -3166,7 +3175,7 @@ impl App {
         let connection_resp = connection_row_action(ui, rect, r.app.as_str());
         let pinned = self.settings.is_pinned(r.app.as_str());
         if pin_resp.changed() {
-            self.settings.save();
+            self.save_settings();
             if pinned {
                 self.next_list_scroll = Some(0.0);
             }
@@ -3547,8 +3556,8 @@ impl App {
             paint_export_icon,
         )
         .on_hover_text(lang.t("ui.export_history"));
-        if export.clicked() && self.export_job.is_none() {
-            self.export_history(ui.ctx());
+        if let Some(range) = export_ui::show(&export, p, lang, self.export_job.is_none()) {
+            self.export_history(ui.ctx(), range);
         }
 
         // IP 常驻。提示放在上半行，避免待下载/待安装状态长期遮住地址。
@@ -3814,7 +3823,7 @@ impl App {
     }
 
     /// 状态在标题右侧显示，不占用滚动区；长消息省略，悬停可查看全文。
-    /// 更新状态优先于普通提示，没有消息时说明设置会自动保存。
+    /// 未保存的设置优先提示，其次是更新状态和普通消息。
     fn settings_status(&mut self, ui: &mut egui::Ui, p: &Palette, lang: Lang, rect: egui::Rect) {
         if self
             .toast
@@ -3824,10 +3833,11 @@ impl App {
             self.toast = None;
         }
         let update = self.update_text(lang);
-        let actionable = update.as_ref().is_some_and(|(_, a)| *a);
-        let text = update
-            .as_ref()
-            .map(|(text, _)| text.as_str())
+        let save_error = self.settings_save.error();
+        let actionable = save_error.is_none() && update.as_ref().is_some_and(|(_, a)| *a);
+        let text = save_error
+            .map(|_| lang.t("ui.settings_save_retrying"))
+            .or_else(|| update.as_ref().map(|(text, _)| text.as_str()))
             .or_else(|| self.toast.as_ref().map(|(text, _)| text.as_str()))
             .unwrap_or_else(|| lang.t("ui.changes_apply_and_save_automatically"));
         let sense = if actionable {
@@ -3837,7 +3847,7 @@ impl App {
         };
         let mut resp = ui
             .interact(rect, ui.id().with("settings-status"), sense)
-            .on_hover_text(text);
+            .on_hover_text(save_error.unwrap_or(text));
         if actionable {
             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             resp.widget_info(|| {
@@ -3845,10 +3855,12 @@ impl App {
             });
             surface::focus(ui.painter(), rect, &resp, p);
         }
-        let color = if matches!(
-            &self.update.phase,
-            crate::update::Phase::Error(_) | crate::update::Phase::Paused { error: Some(_), .. }
-        ) {
+        let color = if save_error.is_some()
+            || matches!(
+                &self.update.phase,
+                crate::update::Phase::Error(_)
+                    | crate::update::Phase::Paused { error: Some(_), .. }
+            ) {
             p.warn
         } else if actionable {
             p.accent
@@ -3863,10 +3875,14 @@ impl App {
         }
     }
 
-    /// 把库里全部历史写成 CSV。
-    fn export_history(&mut self, ctx: &egui::Context) {
+    /// 固定选择时的范围，再在后台读取已有历史。
+    fn export_history(&mut self, ctx: &egui::Context, range: ExportRange) {
+        let request = range.capture();
         let ctx = ctx.clone();
-        match crate::export::ExportJob::start(export_history_csv, move || ctx.request_repaint()) {
+        match crate::export::ExportJob::start(
+            move || export_history_csv(request),
+            move || ctx.request_repaint(),
+        ) {
             Ok(job) => {
                 self.export_job = Some(job);
                 self.toast = Some((
@@ -3884,85 +3900,19 @@ impl App {
     }
 }
 
-/// Background work returns data; the UI formats it using the language selected
-/// when it receives the result, even if the language changed during the export.
-#[derive(Debug)]
-pub struct ExportedHistory {
-    pub rows: u64,
-    pub path: String,
-}
-
-pub fn export_history_csv() -> Result<ExportedHistory, String> {
-    let result = (|| -> Result<ExportedHistory, String> {
-        let path = engine::db_path();
-        if !path.try_exists().map_err(|e| e.to_string())? {
-            return Ok(ExportedHistory {
-                rows: 0,
-                path: String::new(),
-            });
-        }
-        let store = tm_store::Store::open_read_only(&path).map_err(|e| e.to_string())?;
-        if store.row_count().map_err(|e| e.to_string())? == 0 {
-            return Ok(ExportedHistory {
-                rows: 0,
-                path: String::new(),
-            });
-        }
-        let stamp = store.local_now_stamp().map_err(|e| e.to_string())?;
-        let mut last_err = String::new();
-        for dir in [
-            tm_store::default_export_dir(),
-            tm_store::data_dir().join("exports"),
-        ] {
-            for suffix in 0..1000 {
-                let name = if suffix == 0 {
-                    format!("Tramoing-{stamp}.csv")
-                } else {
-                    format!("Tramoing-{stamp}-{suffix}.csv")
-                };
-                let path = dir.join(name);
-                match store.export_csv(0, i64::MAX, &path) {
-                    Ok(rows) => {
-                        return Ok(ExportedHistory {
-                            rows,
-                            path: tildify(&path.to_string_lossy()),
-                        })
-                    }
-                    Err(tm_store::StoreError::Io(e))
-                        if e.kind() == std::io::ErrorKind::AlreadyExists =>
-                    {
-                        last_err = e.to_string();
-                    }
-                    Err(e) => {
-                        last_err = e.to_string();
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_err)
-    })();
-    match &result {
-        Ok(report) => {
-            log::info!(target: "tramoing::export", "导出完成：{} 行 → {}", report.rows, report.path)
-        }
-        Err(error) => log::error!(target: "tramoing::export", "导出失败：{error}"),
-    }
-    result
-}
-
-pub fn export_message(result: &Result<ExportedHistory, String>, lang: Lang) -> String {
-    match result {
-        Ok(report) if report.rows == 0 => lang.t("export.no_history").into(),
-        Ok(report) => lang.format(
-            "export.completed",
-            &[("count", &report.rows.to_string()), ("path", &report.path)],
-        ),
-        Err(error) => lang.format("export.failed", &[("error", error)]),
-    }
-}
-
 // ---------- 绘制小工具 ----------
+
+/// A successful zero is still a 24-hour total. Only unavailable history falls
+/// back to the explicitly labelled total for this process run.
+fn history_summary(snapshot: &Snapshot) -> (&'static str, u64) {
+    match snapshot.day_totals {
+        Some((rx, tx)) => ("ui.24h", rx.saturating_add(tx)),
+        None => (
+            "ui.session",
+            snapshot.session_rx.saturating_add(snapshot.session_tx),
+        ),
+    }
+}
 
 /// 一行内按实际字体宽度省略；禁止长名字或状态文字覆盖相邻控件。
 fn ellipsis_text(
@@ -5727,6 +5677,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_summary_does_not_replace_a_real_zero_with_older_session_traffic() {
+        let mut snapshot = Snapshot {
+            session_rx: 900,
+            session_tx: 100,
+            day_totals: Some((0, 0)),
+            ..Default::default()
+        };
+        assert_eq!(history_summary(&snapshot), ("ui.24h", 0));
+        snapshot.day_totals = None;
+        snapshot.day_error = Some("database unavailable".into());
+        assert_eq!(history_summary(&snapshot), ("ui.session", 1_000));
+        snapshot.day_totals = Some((2_000, 3_000));
+        snapshot.day_error = None;
+        assert_eq!(history_summary(&snapshot), ("ui.24h", 5_000));
+    }
+
+    #[test]
     fn overlay_settings_drag_commits_final_release_value_once() {
         let mut pending = false;
         assert!(!take_overlay_settings_save(&mut pending, false, false));
@@ -5893,26 +5860,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn export_results_use_the_language_at_display_time() {
-        let result = Ok(ExportedHistory {
-            rows: 7,
-            path: "/tmp/{count}.csv".into(),
-        });
-        assert_eq!(
-            export_message(&result, Lang::EN),
-            "Exported 7 rows → /tmp/{count}.csv"
-        );
-        assert_eq!(
-            export_message(&result, Lang::ZH_CN),
-            "已导出 7 行 → /tmp/{count}.csv"
-        );
-        assert_eq!(
-            export_message(&Err("disk full".into()), Lang::EN),
-            "Export failed: disk full"
-        );
     }
 
     #[test]

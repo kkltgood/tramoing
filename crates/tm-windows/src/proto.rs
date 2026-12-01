@@ -11,6 +11,7 @@
 //! v2 每项 pid:u32(4) rx:u64(8) tx:u64(8) name_len:u32(4) = 24 + name_len
 //!        name:[u8; name_len]（UTF-8，完整可执行文件路径，不截断）
 //! 可选帧尾 `TMT1:[u8;4] sampled_at_us:u64`：助手单调时钟上的采集时间。
+//! 后接可选 `TMS1:[u8;4] session_id:[u8;16]`：累计计数器会话，助手重启时改变。
 //! ```
 //! 短路径保持 v1 编码；出现超过 512 字节的路径时使用 v2。新版读取 v1/v2，
 //! 旧界面不支持 v2，必须与助手一起升级。全帧限制 4 MiB，聚合器提前控制容量。
@@ -34,8 +35,9 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const HEADER_LEN: usize = 16;
 const ENTRY_FIXED_V1: usize = 22;
 pub(crate) const ENTRY_FIXED: usize = 24;
-pub(crate) const FRAME_OVERHEAD: usize = HEADER_LEN + 12;
+pub(crate) const FRAME_OVERHEAD: usize = HEADER_LEN + 12 + 20;
 const TIME_TAG: &[u8; 4] = b"TMT1";
+const SESSION_TAG: &[u8; 4] = b"TMS1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcEntry {
@@ -55,6 +57,8 @@ pub struct Frame {
     pub procs: Vec<ProcEntry>,
     /// 同一次助手运行中的单调采集时间（微秒），不受系统校时和传输延迟影响。
     pub sampled_at_us: Option<u64>,
+    /// Same for every cumulative frame from one helper run, including reconnects.
+    pub session_id: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +94,7 @@ impl Frame {
             seq,
             procs,
             sampled_at_us: None,
+            session_id: None,
         }
     }
 
@@ -109,7 +114,8 @@ impl Frame {
         } else {
             ENTRY_FIXED
         };
-        let mut encoded_len = HEADER_LEN + self.sampled_at_us.map_or(0, |_| 12);
+        let mut encoded_len =
+            HEADER_LEN + self.sampled_at_us.map_or(0, |_| 12) + self.session_id.map_or(0, |_| 20);
         for entry in &self.procs {
             if entry.name.len() > MAX_NAME {
                 return Err(ProtoError::NameTooLong(entry.name.len()));
@@ -140,6 +146,10 @@ impl Frame {
         if let Some(at) = self.sampled_at_us {
             out.extend_from_slice(TIME_TAG);
             out.extend_from_slice(&at.to_le_bytes());
+        }
+        if let Some(id) = self.session_id {
+            out.extend_from_slice(SESSION_TAG);
+            out.extend_from_slice(&id);
         }
         Ok(())
     }
@@ -196,10 +206,17 @@ impl Frame {
         } else {
             None
         };
+        let session_id = if buf[cur.pos..].starts_with(SESSION_TAG) {
+            cur.bytes(SESSION_TAG.len())?;
+            Some(cur.bytes(16)?.try_into().unwrap())
+        } else {
+            None
+        };
         Ok(Self {
             seq,
             procs,
             sampled_at_us,
+            session_id,
         })
     }
 }
@@ -306,6 +323,29 @@ mod tests {
             Frame::decode(&encoded[..encoded.len() - 1]),
             Err(ProtoError::Truncated { .. })
         ));
+    }
+
+    #[test]
+    fn session_extension_keeps_v1_v2_and_optional_timestamp_prefixes() {
+        for name in ["short.exe".to_owned(), "微".repeat(200)] {
+            for timestamp in [None, Some(12_345_678)] {
+                let mut legacy = sample();
+                legacy.procs[0].name = name.clone();
+                legacy.sampled_at_us = timestamp;
+                let prefix = legacy.encode().unwrap();
+                let mut identified = legacy.clone();
+                identified.session_id = Some([0x5a; 16]);
+                let encoded = identified.encode().unwrap();
+                assert_eq!(&encoded[..prefix.len()], &prefix);
+                assert_eq!(encoded.len(), prefix.len() + 20);
+                assert_eq!(Frame::decode(&prefix).unwrap(), legacy);
+                assert_eq!(Frame::decode(&encoded).unwrap(), identified);
+                assert!(matches!(
+                    Frame::decode(&encoded[..encoded.len() - 1]),
+                    Err(ProtoError::Truncated { .. })
+                ));
+            }
+        }
     }
 
     #[test]
@@ -478,6 +518,7 @@ mod tests {
         assert_eq!(remaining, 0);
         let mut frame = Frame::new(1, entries);
         frame.sampled_at_us = Some(123);
+        frame.session_id = Some([7; 16]);
         let encoded = frame.encode().unwrap();
         assert_eq!(encoded.len(), MAX_FRAME_BYTES);
         assert_eq!(Frame::decode(&encoded).unwrap(), frame);

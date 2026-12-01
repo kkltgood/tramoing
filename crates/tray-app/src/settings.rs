@@ -11,6 +11,8 @@ use crate::i18n::Lang;
 use tm_core::color::{DisplayColors, Rgb};
 use tm_core::taskbar::{TaskbarItem, TaskbarOrder};
 
+pub(crate) mod persistence;
+
 /// Windows 手动输入的 exe 路径可能与采集器返回的大小写不同。
 pub(crate) fn same_app(a: &str, b: &str) -> bool {
     a == b || (cfg!(windows) && a.to_lowercase() == b.to_lowercase())
@@ -309,12 +311,8 @@ impl Settings {
         }
     }
 
-    pub fn save(&self) {
-        let path = Self::path();
-        if let Err(e) = tm_store::files::atomic_write(&path, self.serialize().as_bytes()) {
-            eprintln!("[settings] 保存失败（{}）：{e}", path.display());
-            log::error!(target: "tramoing::settings", "保存设置失败（{}）：{e}", path.display());
-        }
+    pub fn save(&self) -> std::io::Result<()> {
+        tm_store::files::atomic_write(&Self::path(), self.serialize().as_bytes())
     }
 
     pub fn is_pinned(&self, app: &str) -> bool {

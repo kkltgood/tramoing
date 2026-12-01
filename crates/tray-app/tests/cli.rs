@@ -85,6 +85,53 @@ fn exporting_without_history_succeeds_without_creating_a_database() {
 }
 
 #[test]
+fn export_range_errors_are_localized_and_never_open_the_database() {
+    for (language, invalid, missing, duplicate) in [
+        (
+            "en",
+            "Invalid export range '2d'",
+            "--range requires a value",
+            "Specify --range only once",
+        ),
+        (
+            "zh-CN",
+            "无效的导出范围“2d”",
+            "--range 缺少范围",
+            "--range 只能指定一次",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("history.db");
+        std::fs::write(&database, "database must remain unopened").unwrap();
+        std::fs::write(
+            root.path().join("settings.conf"),
+            format!("lang={language}\n"),
+        )
+        .unwrap();
+        for (args, expected) in [
+            (vec!["--range", "2d"], invalid),
+            (vec!["--range"], missing),
+            (vec!["--range=24h", "--range=all"], duplicate),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_tramoing"))
+                .arg("--export")
+                .args(args)
+                .env("TM_DATA_DIR", root.path())
+                .env("TM_DB_PATH", &database)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(String::from_utf8(output.stderr).unwrap().contains(expected));
+            assert_eq!(
+                std::fs::read_to_string(&database).unwrap(),
+                "database must remain unopened"
+            );
+            assert!(!root.path().join("exports").exists());
+        }
+    }
+}
+
+#[test]
 fn command_line_exports_use_the_saved_language() {
     for (language, expected, diagnostic_label) in [
         ("en", "No history yet", "Diagnostic report: "),

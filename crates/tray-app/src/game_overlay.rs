@@ -43,7 +43,7 @@ impl Runtime {
             self.shutdown();
             return false;
         }
-        self.hardware.configure_nonblocking(
+        self.hardware.configure(
             config.enabled && (config.show_cpu || config.show_gpu),
             1,
             config.show_temperature,
@@ -107,7 +107,7 @@ impl Runtime {
         // Remove the window before asking the background samplers to stop.
         let _ = self.window.update(None);
         self.fps.configure(false);
-        self.hardware.configure_nonblocking(false, 1, false);
+        self.hardware.configure(false, 1, false);
         self.error = None;
     }
 }

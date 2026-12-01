@@ -43,24 +43,6 @@ Unicode true
 !endif
 !endif
 
-; 覆盖安装时正在运行的 exe 会被 Windows 锁住，File 直接覆盖会弹 NSIS 原生
-; 错误框（中止/重试/忽略），用户点「忽略」就会装出「主程序新版、助手旧版」
-; 的半成品。所以写文件前先把旧 exe 删掉，让 File 变成全新写入；真删不掉就
-; 中止并给出明确指引，绝不静默跳过。
-!macro PREPARE_OVERWRITE FILE LABEL
-  IfFileExists "${FILE}" 0 ${LABEL}_done
-    ClearErrors
-    Delete "${FILE}"
-    IfErrors 0 ${LABEL}_done
-      ; taskkill 返回后文件句柄可能还没释放，再给一次机会
-      Sleep 800
-      ClearErrors
-      Delete "${FILE}"
-      IfErrors 0 ${LABEL}_done
-        Abort "无法替换文件：${FILE}$\r$\n$\r$\n请先在任务管理器里结束 tramoing.exe / tramoing-helper.exe（或重启电脑），然后重新运行安装包。$\r$\n$\r$\n不要选「忽略」，否则新版本不会被完整安装。"
-  ${LABEL}_done:
-!macroend
-
 Name "${APP_NAME}"
 BrandingText "${APP_NAME} ${APP_VERSION} (${APP_ARCH})"
 OutFile "..\..\dist\${APP_NAME}-${APP_VERSION}-windows-${APP_ARCH}-setup.exe"
@@ -82,6 +64,7 @@ VIAddVersionKey "LegalCopyright" "MIT"
 ; System plugin calls in the upgrade callbacks must follow SetCompressor.
 !include "upgrade.nsh"
 !include "stop-ui.nsh"
+!include "transaction.nsh"
 
 ; ---------- 安装界面 ----------
 ; 图标同时管三处：安装包自身、卸载程序、以及对话框左上角那个小图标
@@ -128,10 +111,16 @@ Function AcquireDependencyInstallMutex
 FunctionEnd
 
 Function .onGUIEnd
+  Call RollbackInstallTransaction
   ${If} $DependencyInstallMutex != ""
     System::Call 'kernel32::ReleaseMutex(p $DependencyInstallMutex)'
     System::Call 'kernel32::CloseHandle(p $DependencyInstallMutex)'
   ${EndIf}
+FunctionEnd
+
+Function .onInstFailed
+  Call RollbackInstallTransaction
+  SetErrorLevel 1
 FunctionEnd
 
 Function un.onInit
@@ -167,18 +156,75 @@ Function LaunchApp
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
 FunctionEnd
 
+; Undo registration before restoring binaries, otherwise a newly started helper
+; can retain an executable lock. Never remove persistent network-block rules.
+Function StopChangedTransactionHelper
+  ${If} $TxnHelperAttempted == 1
+    nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /End /TN "${TASK_NAME}"'
+    Pop $0
+    nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM "${HELPER_EXE}" /F'
+    Pop $0
+    Sleep 500
+    ${If} $TxnPreviousHelper != "${HELPER_EXE}"
+      ; Fresh installs and legacy rollbacks must not retain a task pointing at
+      ; the removed new helper. The legacy helper restores its own task below.
+      nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /Query /TN "${TASK_NAME}"'
+      Pop $0
+      ${If} $0 == 0
+        nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /Delete /TN "${TASK_NAME}" /F'
+        Pop $0
+        ${If} $0 != 0
+          StrCpy $TxnRollbackFailed 1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function RestoreTransactionHelper
+  ${If} $TxnHelperStopped == 1
+  ${AndIf} $TxnPreviousHelper != ""
+    StrCpy $0 -1
+    ExecWait '"$INSTDIR\$TxnPreviousHelper" --install' $0
+    ${If} $0 != 0
+      StrCpy $TxnRollbackFailed 1
+      DetailPrint "旧版文件已恢复，但采集助手重新注册失败（$0）。"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 ; 升级准备必须排在文件写入之前：NSIS 按脚本顺序执行选中的 section。
 ; 隐藏 section（名字以 - 开头）+ SectionIn RO，保证每次安装都会跑。
-Section "-升级准备：关闭旧进程" SEC_PRE
+Section "-升级准备：暂存文件并关闭旧进程" SEC_PRE
   SectionIn RO
   Call AcquireDependencyInstallMutex
   Call WaitForUpdateParent
+  Call BeginInstallTransaction
+  ; Decompression and disk-space errors happen before any old file is changed.
+  ClearErrors
+  SetOverwrite on
+  File "..\..\dist\windows-${APP_ARCH}\${APP_EXE}"
+  File "..\..\dist\windows-${APP_ARCH}\${HELPER_EXE}"
+  File "..\..\LICENSE"
+  WriteUninstaller "$TxnDir\new\uninstall.exe"
+  ${If} ${Errors}
+    StrCpy $TxnError "暂存新版安装文件失败，原程序尚未替换。"
+    Call FailInstallTransaction
+  ${EndIf}
+  StrCpy $TxnPreviousHelper ""
+  IfFileExists "$INSTDIR\${HELPER_EXE}" 0 +3
+    StrCpy $TxnPreviousHelper "${HELPER_EXE}"
+    Goto previous_helper_known
+  IfFileExists "$INSTDIR\${LEGACY_HELPER_EXE}" 0 previous_helper_known
+    StrCpy $TxnPreviousHelper "${LEGACY_HELPER_EXE}"
+  previous_helper_known:
   DetailPrint "正在关闭旧的 Tramoing 进程..."
   !insertmacro STOP_UI "${APP_EXE}"
   !insertmacro STOP_UI "${LEGACY_APP_EXE}"
 
   ; 计划任务在登录时以最高权限拉起助手，先让它退下来，避免拷贝期间
   ; 任务调度器又把旧 exe 拉起来重新占住文件。
+  StrCpy $TxnHelperStopped 1
   nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /End /TN "${TASK_NAME}"'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /End /TN "${LEGACY_TASK_NAME}"'
@@ -196,23 +242,36 @@ Section "-升级准备：关闭旧进程" SEC_PRE
   Pop $0
   Sleep 300
 
-  !insertmacro PREPARE_OVERWRITE "$INSTDIR\${APP_EXE}" prep_main
-  !insertmacro PREPARE_OVERWRITE "$INSTDIR\${HELPER_EXE}" prep_helper
   ; The helper's kill-on-close job normally stops this child. Also cover an
   ; interrupted older installation before replacing its runtime files.
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM "tramoing-sensors.exe" /F'
   Pop $0
   ; Optional sensors are versioned independently and survive main-app upgrades.
-  !insertmacro PREPARE_OVERWRITE "$INSTDIR\uninstall.exe" prep_uninst
 SectionEnd
 
 Section "托盘程序（必需）" SEC_MAIN
   SectionIn RO
-  SetOutPath "$INSTDIR"
-  File "..\..\dist\windows-${APP_ARCH}\${APP_EXE}"
-  File "..\..\LICENSE"
-  WriteUninstaller "$INSTDIR\uninstall.exe"
+  Call ReplaceInstallPayload
+SectionEnd
 
+Section "流量采集助手（按进程统计必需）" SEC_HELPER
+  SectionIn RO
+  DetailPrint "注册登录自启任务（最高权限）..."
+  StrCpy $TxnHelperAttempted 1
+  StrCpy $0 -1
+  ExecWait '"$INSTDIR\${HELPER_EXE}" --install' $0
+  ${If} $0 != 0
+    StrCpy $TxnError "采集助手安装或启动失败（错误码 $0），已停止更新。日志：%LOCALAPPDATA%\${DATA_DIR}\helper.log"
+    Call FailInstallTransaction
+  ${EndIf}
+  Call CommitInstallTransaction
+SectionEnd
+
+; Publish shortcuts and version metadata only after files and helper registration
+; have succeeded. A failed upgrade keeps the previous registration intact.
+Section "-完成安装" SEC_FINISH
+  SectionIn RO
+  SetOutPath "$INSTDIR"
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\uninstall.exe"
@@ -237,32 +296,11 @@ Section "托盘程序（必需）" SEC_MAIN
   ; 是个空白方块，不通知的话开始菜单可能还挂着那张缓存图。SHCNE_ASSOCCHANGED
   ; 是安装程序里最常用的一招，代价只是让资源管理器重读一次图标。
   System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
-SectionEnd
-
-Section "流量采集助手（按进程统计必需）" SEC_HELPER
-  SectionIn RO
-  SetOutPath "$INSTDIR"
-  File "..\..\dist\windows-${APP_ARCH}\${HELPER_EXE}"
-
-  DetailPrint "注册登录自启任务（最高权限）..."
-  StrCpy $0 -1
-  ExecWait '"$INSTDIR\${HELPER_EXE}" --install' $0
-  ; 助手把失败原因写进日志而不是控制台，这里只能提示去日志里看
-  ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "采集助手安装或启动失败（错误码 $0）。$\r$\n$\r$\n托盘程序仍可启动，但无法统计流量。请以管理员身份运行一次 tramoing-helper.exe --install 后重试。$\r$\n日志：%LOCALAPPDATA%\${DATA_DIR}\helper.log"
-    ${If} $UpgradeMode == 1
-      SetAutoClose false
-      SetErrorLevel 1
-      Abort "采集助手更新失败，请按上述提示修复后重新运行程序。"
-    ${EndIf}
-  ${EndIf}
   ; 只有新版助手安装成功后才清掉旧执行文件和卸载注册项。
-  ${If} $0 == 0
-    Delete "$INSTDIR\${LEGACY_APP_EXE}"
-    Delete "$INSTDIR\${LEGACY_HELPER_EXE}"
-    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_BUNDLE_ID}"
-    DeleteRegKey HKLM "Software\${LEGACY_BUNDLE_ID}"
-  ${EndIf}
+  Delete "$INSTDIR\${LEGACY_APP_EXE}"
+  Delete "$INSTDIR\${LEGACY_HELPER_EXE}"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_BUNDLE_ID}"
+  DeleteRegKey HKLM "Software\${LEGACY_BUNDLE_ID}"
 SectionEnd
 
 ; ---------- 卸载 ----------

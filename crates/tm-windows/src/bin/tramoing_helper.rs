@@ -40,6 +40,23 @@ mod win {
 
     pub const LOG_HINT: &str = r"%LOCALAPPDATA%\Tramoing\helper.log";
 
+    fn counter_session_id() -> Option<[u8; 16]> {
+        use windows_sys::Win32::System::Rpc::{UuidCreate, RPC_S_OK, RPC_S_UUID_LOCAL_ONLY};
+        let mut uuid = windows_sys::core::GUID::from_u128(0);
+        let code = unsafe { UuidCreate(&mut uuid) };
+        if !matches!(code, RPC_S_OK | RPC_S_UUID_LOCAL_ONLY) {
+            // Unknown identity deliberately preserves the legacy safe-baseline behavior.
+            log::warn!(target: "tramoing::helper", "Cannot identify counter session ({code}); reconnect recovery unavailable");
+            return None;
+        }
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(&uuid.data1.to_le_bytes());
+        bytes[4..6].copy_from_slice(&uuid.data2.to_le_bytes());
+        bytes[6..8].copy_from_slice(&uuid.data3.to_le_bytes());
+        bytes[8..].copy_from_slice(&uuid.data4);
+        Some(bytes)
+    }
+
     pub fn main() {
         let directory = std::env::var_os("TM_DATA_DIR")
             .filter(|value| !value.is_empty())
@@ -121,7 +138,11 @@ mod win {
         });
 
         // 采样不随 UI 是否连接而停止。原始 PID 表每秒取走，避免无人连接时无限积累。
-        let latest = Arc::new((Mutex::new(Frame::new(0, Vec::new())), Condvar::new()));
+        let session_id = counter_session_id();
+        let mut initial = Frame::new(0, Vec::new());
+        initial.sampled_at_us = Some(0);
+        initial.session_id = session_id;
+        let latest = Arc::new((Mutex::new(initial), Condvar::new()));
         let output = latest.clone();
         std::thread::spawn(move || {
             let mut cache = PathCache::new();
@@ -131,6 +152,7 @@ mod win {
                 let tick = Instant::now();
                 let mut batch = agg.lock().unwrap().drain_with(|_| String::new());
                 batch.sampled_at_us = Some(source_clock.elapsed().as_micros() as u64);
+                batch.session_id = session_id;
                 let active: Vec<u32> = batch.procs.iter().map(|p| p.pid).collect();
                 // 进程查询在 ETW 锁外，回调不等待系统 API。
                 for entry in &mut batch.procs {
