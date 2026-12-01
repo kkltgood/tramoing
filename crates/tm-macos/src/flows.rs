@@ -1,4 +1,4 @@
-//! `nettop -L`（CSV、按连接）输出解析，以及把流量归属回「发起方」。
+//! `nettop -d -L`（CSV、按连接增量）输出解析，以及把流量归属回「发起方」。
 //!
 //! # 为什么要按连接
 //!
@@ -25,7 +25,8 @@ use std::collections::{HashMap, HashSet};
 
 use tm_core::AppKey;
 
-/// 一条连接（或一个监听 socket）的累计计数。
+/// 一条连接（或一个监听 socket）的采样。
+/// `nettop -d` 的第一帧仍是历史累计，后续帧的 rx/tx 是本次新增字节。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowRow {
     pub pid: u32,
@@ -301,19 +302,6 @@ impl Bytes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FlowKey {
-    pid: u32,
-    /// IPv4 / IPv6 两套 socket 可能落在同一个四元组上，协议要进 key
-    proto: String,
-    /// 通配 socket（`udp4 *:5353<->*:*`）会在每个接口各出一条记录，
-    /// 计数器是分开的，所以接口必须进 key，否则几条记录会互相「差分」，
-    /// 小值那条会被当成计数器回退，凭空多出一大块流量。
-    iface: String,
-    local: (String, u16),
-    remote: (String, u16),
-}
-
 /// 一帧里某个进程的字节分类。
 ///
 /// - `ext`：物理网卡上的外网流量（真正上网卡的）
@@ -328,16 +316,14 @@ struct PidAcc {
 
 /// 逐帧把连接增量归属到发起方。
 ///
-/// 规则见模块注释。关键状态只有一个：每条连接上一次的累计值 ——
-/// 连接关闭后它的字节不会「倒退」，所以必须在连接级别做差分，
-/// 不能直接对进程汇总做差分（关掉一条连接会让汇总变小）。
+/// 字节差分由 nettop 按系统 socket 身份完成。CSV 中的端点和接口不构成
+/// 稳定身份：UDP 的接口可能变化，多个 socket 也可能共用相同端点。
+/// 因此不能再用这些字段做差分、将记录重现视为新连接或合并取最大值。
 #[derive(Debug)]
 pub struct FlowAccounting {
     frame: u64,
-    /// FlowKey -> (上次 rx, 上次 tx, 最后出现的帧)
-    last: std::collections::HashMap<FlowKey, (u64, u64, u64)>,
-    /// 连接消失后还保留几帧，防止同一连接短暂缺席导致重复计基线
-    keep_frames: u64,
+    /// 保留代理转发账本的帧数，与连接字节的生命周期无关。
+    ledger_keep_frames: u64,
     ledgers: HashMap<u32, RelayLedger>,
 }
 
@@ -359,18 +345,21 @@ impl FlowAccounting {
     pub fn new() -> Self {
         Self {
             frame: 0,
-            last: std::collections::HashMap::new(),
-            keep_frames: 8,
+            ledger_keep_frames: 8,
             ledgers: HashMap::new(),
         }
     }
 
-    /// 处理一帧。`resolve(pid, 进程名)` 用来把 pid 归并成应用。
+    /// 处理 `nettop -d` 的一帧：跳过第一帧历史累计，其余帧直接使用源增量。
+    /// `resolve(pid, 进程名)` 用来把 pid 归并成应用。
     pub fn update<F>(&mut self, rows: &[FlowRow], mut resolve: F) -> Vec<(AppKey, Bytes)>
     where
         F: FnMut(u32, &str) -> AppKey,
     {
         self.frame += 1;
+        if self.frame == 1 {
+            return Vec::new();
+        }
 
         // TCP/UDP 可独立绑定同一个端口；双栈 TCP 监听仍可接受 IPv4 连接。
         let listeners: HashSet<(&str, u32, u16)> = rows
@@ -394,38 +383,12 @@ impl FlowAccounting {
         let mut client_side: Vec<(u32, Option<u32>, Bytes)> = Vec::new();
         let mut cli_sum: HashMap<u32, Bytes> = HashMap::new();
 
-        // 同一个四元组可能出现多行：mDNS 这类服务会开多个 socket 共用通配端口，
-        // 每行计数器独立。逐行差分会让小值那行被当成「计数器回退」，每帧凭空
-        // 多出几 MB。这里按 key 合并，取各字段最大值。
-        let mut collapsed: HashMap<FlowKey, (u64, u64, usize)> = HashMap::new();
-        for (idx, r) in rows.iter().enumerate() {
+        // 即使端点和接口相同，每行仍是独立 socket 的源增量，必须分别记账。
+        for r in rows {
             if r.is_listen() || r.local_port == 0 {
                 continue;
             }
-            let key = FlowKey {
-                pid: r.pid,
-                proto: r.proto.clone(),
-                iface: r.iface.clone(),
-                local: (r.local_ip.clone(), r.local_port),
-                remote: (r.remote_ip.clone(), r.remote_port),
-            };
-            let e = collapsed.entry(key).or_insert((0, 0, idx));
-            e.0 = e.0.max(r.rx);
-            e.1 = e.1.max(r.tx);
-        }
-
-        for (key, (cur_rx, cur_tx, idx)) in collapsed {
-            let r = &rows[idx];
-            let (drx, dtx) = match self.last.get(&key) {
-                // 已有基线：正常差分；计数器回退说明端口被复用，按「从 0 重计」处理
-                Some(&(prx, ptx, _)) => (counter_delta(cur_rx, prx), counter_delta(cur_tx, ptx)),
-                // 新连接：这一帧只建基线，避免把连接建立前的历史字节算进来
-                None if self.frame == 1 => (0, 0),
-                None => (cur_rx, cur_tx),
-            };
-            self.last.insert(key, (cur_rx, cur_tx, self.frame));
-
-            let d = Bytes { rx: drx, tx: dtx };
+            let d = Bytes { rx: r.rx, tx: r.tx };
             if d.is_zero() {
                 continue;
             }
@@ -514,7 +477,7 @@ impl FlowAccounting {
 
         // 任何回填都必须消耗同一代理的外网预算，总和始终等于物理接口增量。
         // 外网先于回环到达时已经记到代理；后到的副本抵消 credit，不再新增总量。
-        // 无法仅凭累计采样可靠地撤回历史归属，这部分保留在代理名下。
+        // 无法仅凭异步采样可靠地撤回历史归属，这部分保留在代理名下。
         claims.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (root, app, mut d) in claims {
             let ledger = self.ledgers.entry(root).or_default();
@@ -555,11 +518,9 @@ impl FlowAccounting {
             }
         }
 
-        // 清理消失很久的连接
-        let keep = self.keep_frames;
+        // 清理不再活跃的代理账本。
+        let keep = self.ledger_keep_frames;
         let frame = self.frame;
-        self.last
-            .retain(|_, (_, _, seen)| frame.saturating_sub(*seen) <= keep);
         self.ledgers
             .retain(|_, ledger| frame.saturating_sub(ledger.seen) <= keep);
 
@@ -600,14 +561,6 @@ fn pick_tunnel_owner(acc: &HashMap<u32, PidAcc>, tunnel: Bytes) -> Option<u32> {
         }
     }
     best.map(|(pid, _)| pid)
-}
-
-fn counter_delta(cur: u64, prev: u64) -> u64 {
-    if cur >= prev {
-        cur - prev
-    } else {
-        cur
-    }
 }
 
 #[cfg(test)]
@@ -800,7 +753,7 @@ mod accounting_tests {
             vec![r]
         };
         acc.update(&frame(100), resolve);
-        assert_eq!(of(&acc.update(&frame(600), resolve), "udp-app#42").rx, 500);
+        assert_eq!(of(&acc.update(&frame(500), resolve), "udp-app#42").rx, 500);
     }
 
     /// 系统代理下的一次下载：客户端回环 rx = 代理回环 tx = 代理外网 rx。
@@ -1127,47 +1080,100 @@ mod accounting_tests {
         assert_eq!(of(&out, "clash#9").rx, 500_000);
     }
 
-    /// 通配 socket（mDNS）会按接口各出一条记录，计数器互相独立。
-    /// key 里漏掉接口时，小值那条会被当成「计数器回退」，凭空多出流量。
+    /// 不同接口的源增量都必须保留。
     #[test]
     fn wildcard_socket_on_multiple_interfaces_is_not_phantom_traffic() {
         let mut acc = FlowAccounting::new();
         let frame = |bridge: u64, ap1: u64| {
             vec![
-                row(
-                    491,
-                    "mDNSResponder",
-                    "bridge100",
-                    "",
-                    "*",
-                    5353,
-                    "*",
-                    0,
-                    bridge,
-                    0,
-                ),
-                row(491, "mDNSResponder", "ap1", "", "*", 5353, "*", 0, ap1, 0),
+                wildcard_udp("bridge100", bridge, 0),
+                wildcard_udp("ap1", ap1, 0),
             ]
         };
         acc.update(&frame(1000, 400), resolve);
-        let out = acc.update(&frame(2000, 800), resolve);
-        assert_eq!(of(&out, "mDNSResponder#491").rx, 1400);
+        let out = acc.update(&frame(1000, 400), resolve);
+        assert_eq!(of(&out, "mDNSResponder#494").rx, 1400);
     }
 
-    /// 同一个四元组出现多行（mDNS 多个 socket 共用通配端口），
-    /// 计数器独立，不能互相差分 —— 否则小值那行会被当成回退，每帧凭空多出流量。
+    /// 多个 socket 共用通配端口时，每行都是独立增量，不能取最大值或互相差分。
     #[test]
-    fn duplicate_rows_for_one_tuple_do_not_phantom() {
+    fn sockets_sharing_one_tuple_preserve_all_deltas() {
         let mut acc = FlowAccounting::new();
-        let frame = |a: u64, b: u64| {
-            vec![
-                row(3006, "Chrome", "en7", "", "*", 5353, "*", 0, a, 1002),
-                row(3006, "Chrome", "en7", "", "*", 5353, "*", 0, b, 1002),
-            ]
-        };
+        let frame = |a: u64, b: u64| vec![wildcard_udp("en7", a, 10), wildcard_udp("en7", b, 20)];
         acc.update(&frame(2_000_000, 3_000_000), resolve);
-        let out = acc.update(&frame(2_000_100, 3_000_200), resolve);
-        assert_eq!(of(&out, "Chrome#3006").rx, 200);
+        let out = acc.update(&frame(100, 200), resolve);
+        assert_eq!(of(&out, "mDNSResponder#494"), Bytes { rx: 300, tx: 30 });
+
+        // 原先累计最大的那条消失、再出现，另一条的真实小增量仍应正常计入。
+        let out = acc.update(&[wildcard_udp("en7", 40, 5)], resolve);
+        assert_eq!(of(&out, "mDNSResponder#494"), Bytes { rx: 40, tx: 5 });
+        let out = acc.update(&frame(50, 30), resolve);
+        assert_eq!(of(&out, "mDNSResponder#494"), Bytes { rx: 80, tx: 30 });
+    }
+
+    fn wildcard_udp(iface: &str, rx: u64, tx: u64) -> FlowRow {
+        let mut r = row(494, "mDNSResponder", iface, "", "", 5353, "", 0, rx, tx);
+        r.proto = "udp4".into();
+        r
+    }
+
+    #[test]
+    fn udp_interface_changes_only_count_source_deltas() {
+        let mut acc = FlowAccounting::new();
+        // 现场 mDNS 历史累计；第一帧必须全部丢弃。
+        assert!(acc
+            .update(
+                &[wildcard_udp("bridge102", 44_523_676, 14_238_139)],
+                resolve
+            )
+            .is_empty());
+        for (iface, rx, tx) in [
+            ("en7", 0, 0),
+            ("bridge102", 532, 58),
+            ("en7", 532, 58),
+            ("bridge102", 100, 20),
+        ] {
+            assert_eq!(
+                of(
+                    &acc.update(&[wildcard_udp(iface, rx, tx)], resolve),
+                    "mDNSResponder#494"
+                ),
+                Bytes { rx, tx },
+                "接口变化、相同或变小的增量都不应触发再次差分"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_reappearing_after_a_gap_counts_only_current_delta() {
+        let mut acc = FlowAccounting::new();
+        acc.update(&[wildcard_udp("en7", 44_523_676, 14_238_139)], resolve);
+        for _ in 0..20 {
+            assert!(acc.update(&[], resolve).is_empty());
+        }
+        assert!(acc.update(&[wildcard_udp("en7", 0, 0)], resolve).is_empty());
+        assert_eq!(
+            of(
+                &acc.update(&[wildcard_udp("en7", 177, 490)], resolve),
+                "mDNSResponder#494"
+            ),
+            Bytes { rx: 177, tx: 490 }
+        );
+    }
+
+    #[test]
+    fn empty_first_frame_keeps_following_deltas() {
+        let mut acc = FlowAccounting::new();
+        assert!(acc.update(&[], resolve).is_empty());
+        for _ in 0..2 {
+            assert_eq!(
+                of(
+                    &acc.update(&[wildcard_udp("en7", 1024, 2048)], resolve),
+                    "mDNSResponder#494"
+                ),
+                Bytes { rx: 1024, tx: 2048 }
+            );
+        }
     }
 
     /// 启动基线之后出现的新连接必须保留第一批字节。
@@ -1222,9 +1228,8 @@ mod accounting_tests {
 
     #[test]
     fn delayed_proxy_forwarding_conserves_external_total() {
-        let mut acc = FlowAccounting::new();
-        let frame = |ext, forwarded| {
-            vec![
+        let frame = |ext, forwarded, upload| {
+            let mut rows = vec![
                 listen(9, "proxy", 7890),
                 row(
                     100,
@@ -1262,12 +1267,35 @@ mod accounting_tests {
                     ext,
                     0,
                 ),
-            ]
+            ];
+            if upload {
+                for r in &mut rows {
+                    std::mem::swap(&mut r.rx, &mut r.tx);
+                }
+            }
+            rows
         };
-        acc.update(&frame(0, 0), resolve);
-        let a = acc.update(&frame(10_000, 0), resolve);
-        let b = acc.update(&frame(11_000, 10_000), resolve);
-        assert_eq!(a.iter().chain(&b).map(|(_, d)| d.rx).sum::<u64>(), 11_000);
+        for upload in [false, true] {
+            // 两种方向、两种到达顺序，客户端副本都不能增加外网总量。
+            for intervals in [[(10_000, 0), (1000, 10_000)], [(0, 10_000), (11_000, 0)]] {
+                let mut acc = FlowAccounting::new();
+                acc.update(&frame(0, 0, upload), resolve);
+                let mut total = Bytes::default();
+                for (ext, forwarded) in intervals {
+                    for (_, d) in acc.update(&frame(ext, forwarded, upload), resolve) {
+                        total.add(d);
+                    }
+                }
+                assert_eq!(
+                    total,
+                    if upload {
+                        Bytes { rx: 0, tx: 11_000 }
+                    } else {
+                        Bytes { rx: 11_000, tx: 0 }
+                    }
+                );
+            }
+        }
     }
 
     #[test]

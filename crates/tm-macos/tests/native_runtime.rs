@@ -4,14 +4,152 @@
 //! TM_TEST_PROXY and downloads 4 MiB of public test data.
 #![cfg(target_os = "macos")]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tm_macos::NettopSampler;
 use tm_sampler::Sampler;
+
+#[test]
+#[ignore = "requires live nettop and local TCP/UDP sockets"]
+fn live_nettop_delta_mode_preserves_repeated_intervals_and_new_sockets() {
+    use tm_macos::{FlowParser, FlowRow};
+
+    struct Collector {
+        child: Child,
+        frames: mpsc::Receiver<Vec<FlowRow>>,
+        reader: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Collector {
+        fn sample(&self) -> Vec<FlowRow> {
+            self.frames
+                .recv_timeout(Duration::from_secs(6))
+                .expect("nettop delta frame")
+        }
+
+        fn interval_bytes(&self, port: u16, proto: &str) -> u64 {
+            // The parser delivers a frame at the next header, so allow that
+            // queued interval plus two later frames to observe the write.
+            (0..3)
+                .map(|_| {
+                    self.sample()
+                        .iter()
+                        .filter(|row| row.local_port == port && row.proto == proto)
+                        .map(|row| row.tx)
+                        .sum::<u64>()
+                })
+                .sum()
+        }
+    }
+
+    impl Drop for Collector {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(6)))
+        .unwrap();
+    client.write_all(&[0x5a; 65536]).unwrap();
+    server.read_exact(&mut [0; 65536]).unwrap();
+    let port = client.local_addr().unwrap().port();
+    let udp_sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let udp_receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_receiver
+        .set_read_timeout(Some(Duration::from_secs(6)))
+        .unwrap();
+    let udp_address = udp_receiver.local_addr().unwrap();
+    udp_sender.send_to(&[0x5a; 8192], udp_address).unwrap();
+    assert_eq!(udp_receiver.recv(&mut [0; 8192]).unwrap(), 8192);
+    let udp_port = udp_sender.local_addr().unwrap().port();
+
+    let (master, slave) = tm_macos::pty::open(400, 60).unwrap();
+    let child = Command::new(tm_macos::sampler::DEFAULT_NETTOP)
+        .args([
+            "-x",
+            "-n",
+            "-d",
+            "-L",
+            "0",
+            "-s",
+            "1",
+            "-p",
+            &std::process::id().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start nettop delta source");
+    let (tx, frames) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut parser = FlowParser::new();
+        for line in BufReader::new(master).lines() {
+            let Ok(line) = line else { break };
+            if let Some(frame) = parser.feed(&line) {
+                if tx.send(frame).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let collector = Collector {
+        child,
+        frames,
+        reader: Some(reader),
+    };
+    let first_frame = collector.sample();
+    let baseline: u64 = first_frame
+        .iter()
+        .filter(|row| row.local_port == port && row.proto == "tcp4")
+        .map(|row| row.tx)
+        .sum();
+    assert!(baseline >= 65536, "first frame contains socket history");
+    let udp_baseline: u64 = first_frame
+        .iter()
+        .filter(|row| row.local_port == udp_port && row.proto == "udp4")
+        .map(|row| row.tx)
+        .sum();
+    assert!(udp_baseline >= 8192, "first frame contains UDP history");
+
+    for _ in 0..2 {
+        client.write_all(&[0x5a; 1024]).unwrap();
+        server.read_exact(&mut [0; 1024]).unwrap();
+        assert_eq!(collector.interval_bytes(port, "tcp4"), 1024);
+    }
+    for _ in 0..2 {
+        udp_sender.send_to(&[0x5a; 1024], udp_address).unwrap();
+        assert_eq!(udp_receiver.recv(&mut [0; 1024]).unwrap(), 1024);
+        assert_eq!(collector.interval_bytes(udp_port, "udp4"), 1024);
+    }
+
+    let mut new_client = TcpStream::connect(address).unwrap();
+    let (mut new_server, _) = listener.accept().unwrap();
+    new_server
+        .set_read_timeout(Some(Duration::from_secs(6)))
+        .unwrap();
+    new_client.write_all(&[0x5a; 2048]).unwrap();
+    new_server.read_exact(&mut [0; 2048]).unwrap();
+    assert_eq!(
+        collector.interval_bytes(new_client.local_addr().unwrap().port(), "tcp4"),
+        2048,
+        "a socket first observed after startup retains its first bytes"
+    );
+}
 
 #[test]
 #[ignore = "requires live nettop and local IPv4/IPv6 sockets"]

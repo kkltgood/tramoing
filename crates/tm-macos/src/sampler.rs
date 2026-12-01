@@ -1,4 +1,4 @@
-//! `nettop` 采样器：按连接解析，再把流量归属回发起方。
+//! `nettop -d` 采样器：按连接解析源增量，再把流量归属回发起方。
 //!
 //! 结构上分两个线程：
 //! - 读线程：`BufReader` 阻塞读 nettop 的 CSV 输出，凑满一帧就丢进 channel；
@@ -13,6 +13,9 @@
 //!
 //! 见 [`crate::flows`]：汇总口径下走系统代理的流量会被重复计算，或者只能记到
 //! 代理名下。按连接解析才能既保证总量、又归到发起方。
+//!
+//! `-d` 的第一帧仍包含已有 socket 的历史累计，记账层将其忽略；后续帧由
+//! nettop 按真实 socket 计算增量，避免接口变化或共用端口被误判为计数器重置。
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -77,9 +80,10 @@ impl NettopSampler {
         let interval = Duration::from_secs(interval.as_secs().max(1));
         let delay = interval.as_secs().to_string();
 
-        // -L 0：CSV + 一直采；-n：不做地址反解（稳定、快，名字里也不会冒逗号）
+        // -d：源增量；-L 0：CSV + 一直采；-n：不做地址反解。
+        // 首帧仍为历史累计，由 FlowAccounting 忽略，后续每行直接归属。
         // 不加 -t：回环连接是回填代理流量的依据，总量在 flows 模块里只取外网。
-        let args: Vec<&str> = vec!["-x", "-n", "-L", "0", "-s", delay.as_str()];
+        let args: Vec<&str> = vec!["-x", "-n", "-d", "-L", "0", "-s", delay.as_str()];
 
         let mut cmd = Command::new(bin);
         // nettop 即使在日志模式也监听 stdin。/dev/null 会持续报告 EOF，
@@ -460,6 +464,45 @@ printf 't,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,100,0,\ntime,,
     }
 
     #[test]
+    fn collector_requests_deltas_and_accumulates_each_interval_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("collector");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+delta=false
+for argument in "$@"; do
+    if [ "$argument" = '-d' ]; then delta=true; fi
+done
+if [ "$delta" != true ]; then exit 1; fi
+for bytes in 9000000000 1000 1000 2500 20 0; do
+    printf 'time,,interface,state,bytes_in,bytes_out,\n'
+    printf 't,test-client.999999,,,0,0,\n'
+    printf 't,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,%s,%s,\n' "$bytes" "$bytes"
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut sampler =
+            NettopSampler::spawn_command(bin.to_str().unwrap(), Duration::from_secs(1)).unwrap();
+        for expected in [0, 1000, 2000, 4500, 4520, 4520] {
+            sampler.sample().expect("collector must receive -d");
+            assert_eq!(
+                sampler.total_bytes("test-client"),
+                Bytes {
+                    rx: expected,
+                    tx: expected
+                }
+            );
+        }
+        assert!(matches!(sampler.sample(), Err(SamplerError::Closed)));
+    }
+
+    #[test]
     fn queued_frames_use_read_time_instead_of_consumption_time() {
         // 使用立刻退出的本地程序，随后注入帧，不运行真实 nettop 或修改环境变量。
         let mut sampler =
@@ -474,7 +517,7 @@ printf 't,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,100,0,\ntime,,
             parser.feed("t,test-client.999999,,,0,0,");
             parser.feed(&format!(
                 "t,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,{},0,",
-                i * 1000
+                if i == 0 { 9_000_000_000u64 } else { 1000 }
             ));
             tx.send((
                 start + Duration::from_secs(i),
