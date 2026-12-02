@@ -180,10 +180,11 @@ impl Viewport {
                         ..Default::default()
                     };
                 }
-                let hint = if self.zoomed() {
-                    "traffic.pan_hint"
-                } else {
-                    "traffic.zoom_hint"
+                let hint = match (self.zoomed(), cfg!(target_os = "macos")) {
+                    (true, true) => "traffic.pan_hint_macos",
+                    (false, true) => "traffic.zoom_hint_macos",
+                    (true, false) => "traffic.pan_hint",
+                    (false, false) => "traffic.zoom_hint",
                 };
                 ui.label(
                     egui::RichText::new(lang.t(hint))
