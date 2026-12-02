@@ -17,6 +17,13 @@ pub(super) fn show(
     {
         egui::Popup::open_id(&response.ctx, popup_id);
     }
+    let was_open = egui::Popup::is_id_open(&response.ctx, popup_id);
+    let keyboard_open =
+        !was_open && response.clicked() && !response.clicked_by(egui::PointerButton::Primary);
+    let escape = was_open
+        && response
+            .ctx
+            .input(|input| input.key_pressed(egui::Key::Escape));
     let mut chosen = None;
     egui::Popup::menu(response)
         .id(popup_id)
@@ -44,18 +51,22 @@ pub(super) fn show(
             ui.visuals_mut().widgets.active.weak_bg_fill = mix(p.surface, p.accent, 0.18);
             for range in ExportRange::ALL {
                 let label = lang.t(range.label_key());
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new(RichText::new(label).size(12.0)).frame(false),
-                    )
-                    .clicked()
-                {
+                let option = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::Button::new(RichText::new(label).size(12.0)).frame_when_inactive(false),
+                );
+                if keyboard_open && range == ExportRange::Hours24 {
+                    option.request_focus();
+                }
+                if option.clicked() {
                     chosen = Some(range);
                     ui.close();
                 }
             }
         });
+    if chosen.is_some() || escape {
+        response.request_focus();
+    }
     chosen
 }
 
@@ -150,6 +161,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn keyboard_focus_highlights_the_range_that_enter_exports() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let p = theme::palette(false);
+        let frame = |events| render(&ctx, Lang::EN, false, true, events);
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![key(egui::Key::Tab, true)]);
+        frame(vec![
+            key(egui::Key::Tab, false),
+            key(egui::Key::Enter, true),
+        ]);
+        frame(vec![
+            key(egui::Key::Enter, false),
+            key(egui::Key::Tab, true),
+        ]);
+        let (output, _) = frame(vec![key(egui::Key::Tab, false)]);
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text == Lang::EN.t(ExportRange::Days7.label_key()) =>
+                {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.rect.contains(label) && rect.fill == mix(p.surface, p.accent, 0.18)
+        )));
+        assert_eq!(
+            frame(vec![key(egui::Key::Enter, true)]).1,
+            Some(ExportRange::Days7)
+        );
     }
 
     #[test]

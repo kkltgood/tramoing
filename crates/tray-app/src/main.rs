@@ -176,6 +176,14 @@ fn run(args: &[String]) -> eframe::Result<()> {
     }
     // 无界面导出：tramoing --export [--range 24h|7d|30d|all]
     if args.iter().any(|a| a == "--export") {
+        let range = match export::parse_range_argument(args) {
+            Ok(range) => range,
+            Err(error) => {
+                let lang = i18n::resolve(settings::Settings::load().lang);
+                eprintln!("{}", error.message(lang));
+                std::process::exit(2);
+            }
+        };
         if let Err(error) = tm_store::prepare_data_dir() {
             log::error!(target: "tramoing::migration", "导入旧数据失败：{error}");
             let lang = i18n::resolve(settings::Settings::load().lang);
@@ -187,13 +195,6 @@ fn run(args: &[String]) -> eframe::Result<()> {
         }
         // Resolve after migration, so an existing user's saved language applies.
         let lang = i18n::resolve(settings::Settings::load().lang);
-        let range = match export::parse_range_argument(args) {
-            Ok(range) => range,
-            Err(error) => {
-                eprintln!("{}", error.message(lang));
-                std::process::exit(2);
-            }
-        };
         let request = range.capture();
         let result = export::export_history_csv(request);
         let message = export::export_message(&result, lang);

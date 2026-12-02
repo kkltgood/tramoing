@@ -206,15 +206,26 @@ fn default_paths_import_legacy_settings_before_export() {
     let new = base.join(tm_core::identity::APP_NAME);
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("settings.conf"), "max_apps=7\nlang=en\n").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_tramoing"))
-        .arg("--export")
-        .env_remove("TM_DATA_DIR")
-        .env_remove("TM_DB_PATH")
-        .env("LOCALAPPDATA", root.path())
-        .env("HOME", root.path())
-        .env("USERPROFILE", root.path())
-        .output()
-        .unwrap();
+    let export = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tramoing"))
+            .arg("--export")
+            .args(args)
+            .env_remove("TM_DATA_DIR")
+            .env_remove("TM_DB_PATH")
+            .env("LOCALAPPDATA", root.path())
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .output()
+            .unwrap()
+    };
+    std::fs::write(old.join("history.db"), "damaged legacy database").unwrap();
+    let invalid = export(&["--range", "2d"]);
+    assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+    assert!(!new.join(".migration.lock").exists());
+    assert!(!new.join("history.db").exists());
+    assert!(!new.join("settings.conf").exists());
+    std::fs::remove_file(old.join("history.db")).unwrap();
+    let output = export(&[]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(new.join("settings.conf")).unwrap(),

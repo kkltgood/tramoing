@@ -117,9 +117,13 @@ impl Maintenance {
     ) {
         self.recovered(recovery);
         self.written(pending.flush(store).map_err(|e| e.to_string()));
-        self.prune(now, wall, days, |before| {
-            store.prune_before(before).map_err(|e| e.to_string())
-        });
+        // A zero retention means the settings file could not yet be read.
+        // Keep recording and querying history until its real retention is known.
+        if days > 0 {
+            self.prune(now, wall, days, |before| {
+                store.prune_before(before).map_err(|e| e.to_string())
+            });
+        }
         self.query(wall, |from, to| {
             store.total_between(from, to).map_err(|e| e.to_string())
         });
@@ -297,6 +301,28 @@ mod tests {
     }
 
     const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn unknown_retention_preserves_old_history_while_maintenance_keeps_recording() {
+        use std::time::UNIX_EPOCH;
+        use tm_core::AppKey;
+
+        let mut store = Store::open_memory().unwrap();
+        let mut pending = Pending::default();
+        let mut maintenance = Maintenance::default();
+        let now = Instant::now();
+        let wall = 1_800_000_000_u64;
+        let at = |days_ago: u64| UNIX_EPOCH + Duration::from_secs(wall - days_ago * 86_400);
+        for (age, bytes) in [(100, 1), (60, 2), (0, 3)] {
+            pending.add(at(age), &[(AppKey::from("app"), bytes, 0)]);
+        }
+        maintenance.run(&mut store, &mut pending, now, wall as i64, 0, Ok(()));
+        assert_eq!(store.row_count().unwrap(), 3);
+        assert_eq!(maintenance.totals(), Some((3, 0)));
+        maintenance.run(&mut store, &mut pending, now, wall as i64, 90, Ok(()));
+        assert_eq!(store.row_count().unwrap(), 2);
+        assert_eq!(store.total_between(0, wall as i64).unwrap(), (2, 0));
+    }
 
     #[test]
     fn total_query_failure_discards_old_value_and_all_error_categories_recover_independently() {

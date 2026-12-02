@@ -24,6 +24,7 @@ struct CounterContinuity {
     previous: Option<CounterSession>,
     restarted: bool,
     source_clock: Option<(u64, Instant)>,
+    last_observed: Option<Instant>,
 }
 
 impl CounterContinuity {
@@ -67,6 +68,34 @@ impl CounterContinuity {
             .source_clock
             .get_or_insert((at, mapped.unwrap_or(received_at)));
         anchor.checked_add(Duration::from_micros(at.checked_sub(base)?))
+    }
+
+    fn observe(
+        &mut self,
+        session: Option<CounterSession>,
+        source_reset: bool,
+        mapped: Option<Instant>,
+        received_at: Instant,
+        wall: SystemTime,
+    ) -> (bool, SampleTimes, Instant) {
+        let previous_session = self.previous;
+        let reset = self.needs_reset(session, source_reset);
+        let times = sample_times(self.source_time(mapped, received_at), received_at, wall);
+        let previous_at = self.last_observed.replace(times.observed);
+        // A cumulative gap has no per-second breakdown. A rolling window may
+        // include those bytes only while it covers the entire observed interval.
+        let window_at = match (previous_at, previous_session, session) {
+            (Some(previous), Some(last), Some(current))
+                if !reset
+                    && (source_reset
+                        || current.sequence.saturating_sub(last.sequence) > 1
+                        || times.observed.saturating_duration_since(previous) >= STALE_AFTER) =>
+            {
+                previous
+            }
+            _ => times.observed,
+        };
+        (reset, times, window_at)
     }
 }
 
@@ -433,18 +462,23 @@ where
                     match s.sample() {
                         Ok(samples) => {
                             let source_reset = s.take_reset();
-                            if continuity.needs_reset(s.counter_session(), source_reset) {
+                            let received_at = Instant::now();
+                            let (reset, times, window_at) = continuity.observe(
+                                s.counter_session(),
+                                source_reset,
+                                s.sampled_at(),
+                                received_at,
+                                SystemTime::now(),
+                            );
+                            if reset {
                                 calc.reset_baseline();
                                 trend.clear();
                             }
-                            let received_at = Instant::now();
                             health.recovered(received_at);
                             backoff = 1;
-                            let source = continuity.source_time(s.sampled_at(), received_at);
-                            let times = sample_times(source, received_at, SystemTime::now());
                             rates = Some(calc.update(times.source, &samples));
                             let deltas = calc.take_deltas();
-                            tracker.push_at(times.observed, &deltas);
+                            tracker.push_at(window_at, &deltas);
                             pending.add(times.wall, &deltas);
                         }
                         Err(SamplerError::Timeout) => {
@@ -642,6 +676,49 @@ mod tests {
             sequence,
             sampled_at_us: Some(sequence * 1_000_000),
         })
+    }
+
+    #[test]
+    fn recovered_bytes_expire_from_windows_at_the_start_of_the_gap() {
+        for transport_reset in [false, true] {
+            let start = Instant::now();
+            let mut continuity = CounterContinuity::default();
+            let mut tracker = WindowTracker::default();
+            let mut calc = RateCalculator::new();
+            let mut pending = Pending::default();
+            let app = AppKey::from("browser");
+            let transferred = 150 * 1024 * 1024;
+            for (second, bytes, reconnect) in [
+                (0, 0, false),
+                (721, transferred, transport_reset),
+                (722, transferred + 1024, false),
+            ] {
+                let at = start + Duration::from_secs(second);
+                let wall = UNIX_EPOCH + Duration::from_secs(second);
+                let (reset, times, window_at) =
+                    continuity.observe(counter_session(1, second), reconnect, Some(at), at, wall);
+                if reset {
+                    calc.reset_baseline();
+                }
+                calc.update(
+                    times.source,
+                    &[tm_core::ProcSample::new(1, "browser", bytes, 0)],
+                );
+                let deltas = calc.take_deltas();
+                tracker.push_at(window_at, &deltas);
+                tracker.push_at(times.observed, &[]);
+                pending.add(times.wall, &deltas);
+            }
+            for seconds in [60, 300, 600] {
+                assert_eq!(tracker.bytes(seconds), vec![(app.clone(), 1024, 0)]);
+            }
+            assert_eq!(
+                tracker.bytes(3600),
+                vec![(app.clone(), transferred + 1024, 0)]
+            );
+            assert_eq!(calc.session_total(), (transferred + 1024, 0));
+            assert_eq!(pending.0[&720][&app], (transferred + 1024, 0));
+        }
     }
 
     #[test]

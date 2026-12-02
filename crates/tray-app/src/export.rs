@@ -135,6 +135,7 @@ pub fn parse_range_argument(args: &[String]) -> Result<ExportRange, RangeArgumen
 /// during export takes effect. Paths remain absolute for CLI and opening files.
 #[derive(Debug)]
 pub struct ExportedHistory {
+    range: ExportRange,
     pub rows: u64,
     pub path: String,
 }
@@ -163,6 +164,7 @@ fn export_history_to(
     directories: &[std::path::PathBuf],
 ) -> Result<ExportedHistory, String> {
     let empty = || ExportedHistory {
+        range: request.range,
         rows: 0,
         path: String::new(),
     };
@@ -194,6 +196,7 @@ fn export_history_to(
             match store.export_csv(request.from, request.to, &path) {
                 Ok(rows) => {
                     return Ok(ExportedHistory {
+                        range: request.range,
                         rows,
                         path: path.to_string_lossy().into_owned(),
                     })
@@ -215,6 +218,9 @@ fn export_history_to(
 
 pub fn export_message(result: &Result<ExportedHistory, String>, lang: Lang) -> String {
     match result {
+        Ok(report) if report.rows == 0 && report.range != ExportRange::All => {
+            lang.t("export.no_history_in_range").into()
+        }
         Ok(report) if report.rows == 0 => lang.t("export.no_history").into(),
         Ok(report) => lang.format(
             "export.completed",
@@ -390,6 +396,15 @@ mod tests {
         let empty = export_history_to(&database, request, std::slice::from_ref(&fallback)).unwrap();
         assert_eq!(empty.rows, 0);
         assert!(empty.path.is_empty());
+        let result = Ok(empty);
+        assert_eq!(
+            export_message(&result, Lang::EN),
+            "No history in the selected range"
+        );
+        assert_eq!(
+            export_message(&result, Lang::ZH_CN),
+            "所选范围内没有历史数据"
+        );
         assert!(!fallback.exists());
         store
             .add_deltas(
@@ -409,6 +424,7 @@ mod tests {
     #[test]
     fn export_results_use_the_language_at_display_time() {
         let result = Ok(ExportedHistory {
+            range: ExportRange::All,
             rows: 7,
             path: "/tmp/{count}.csv".into(),
         });

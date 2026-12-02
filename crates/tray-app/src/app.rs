@@ -429,7 +429,8 @@ impl App {
             move || ctx.request_repaint()
         });
 
-        let settings = Settings::load();
+        let (settings, settings_save) =
+            crate::settings::persistence::SaveState::load(&Settings::path());
         ctx.set_theme(theme_pref(settings.theme));
 
         // 滚动条改成悬浮细条：不占内容宽度，列表右侧的速率数字不会在
@@ -457,7 +458,9 @@ impl App {
         let lang = crate::i18n::resolve(settings.lang);
 
         // 保留天数从设置里来，改完立刻对采样线程生效
-        let retention = Arc::new(AtomicI64::new(settings.retention_days));
+        let retention = Arc::new(AtomicI64::new(
+            settings_save.retention_days(&settings).unwrap_or(0),
+        ));
 
         // 采样线程每出一帧就唤醒一次界面
         let rx = engine::spawn(
@@ -540,7 +543,7 @@ impl App {
             #[cfg(not(target_os = "macos"))]
             tray_build_at: Instant::now(),
             icons,
-            settings_save: crate::settings::persistence::SaveState::default(),
+            settings_save,
             launch_at_login: autostart::is_enabled(),
             view: if std::env::var("TM_VIEW")
                 .map(|v| v == "settings")
@@ -724,7 +727,8 @@ impl App {
         }
         let due = if self.force_update_check {
             true
-        } else if !self.settings.update_check
+        } else if self.settings_save.awaiting_read()
+            || !self.settings.update_check
             || !self.update.can_auto_check()
             || crate::update::manifest_url().is_none()
         {
@@ -1344,10 +1348,10 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(windows)]
         if std::mem::take(&mut self.overlay_settings_pending) {
-            self.settings_save.request();
+            self.settings_save.request(&self.settings);
         }
         self.settings_save
-            .flush(&self.settings, Instant::now(), true);
+            .flush(&mut self.settings, Instant::now(), true);
         if let Some(error) = self.settings_save.error() {
             log::error!(target: "tramoing::settings", "退出时设置仍未保存：{error}");
         }
@@ -1645,9 +1649,12 @@ impl eframe::App for App {
         let defer_settings = self.overlay_settings_pending && ctx.input(|i| i.pointer.any_down());
         #[cfg(not(windows))]
         let defer_settings = false;
-        if !defer_settings {
-            self.settings_save
-                .flush(&self.settings, Instant::now(), false);
+        if !defer_settings
+            && self
+                .settings_save
+                .flush(&mut self.settings, Instant::now(), false)
+        {
+            self.apply_settings(ctx);
         }
         self.rx.connections.select(
             (self.visible && self.view == View::Connections)
@@ -2039,6 +2046,7 @@ impl App {
                 ui.ctx().request_repaint();
                 return;
             }
+            self.save_settings();
             self.apply_settings(ui.ctx());
         }
     }
@@ -2770,13 +2778,16 @@ impl App {
         }
     }
 
-    /// 设置改动后立刻生效并落盘。
+    /// UI edits and preferences recovered from disk take effect immediately.
     fn apply_settings(&mut self, ctx: &egui::Context) {
-        self.save_settings();
         ctx.set_theme(theme_pref(self.settings.theme));
         self.lang = crate::i18n::resolve(self.settings.lang);
-        self.retention
-            .store(self.settings.retention_days, Ordering::Relaxed);
+        self.retention.store(
+            self.settings_save
+                .retention_days(&self.settings)
+                .unwrap_or(0),
+            Ordering::Relaxed,
+        );
         #[cfg(any(target_os = "macos", windows))]
         self.performance.configure(
             self.settings.performance_enabled,
@@ -2806,14 +2817,16 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        self.settings_save.request();
+        self.settings_save.request(&self.settings);
         #[cfg(windows)]
         {
             // This full-settings request also includes earlier overlay edits.
             self.overlay_settings_pending = false;
         }
-        self.settings_save
-            .flush(&self.settings, Instant::now(), false);
+        if !self.settings_save.awaiting_read() {
+            self.settings_save
+                .flush(&mut self.settings, Instant::now(), false);
+        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette, lang: Lang) {
@@ -3836,7 +3849,13 @@ impl App {
         let save_error = self.settings_save.error();
         let actionable = save_error.is_none() && update.as_ref().is_some_and(|(_, a)| *a);
         let text = save_error
-            .map(|_| lang.t("ui.settings_save_retrying"))
+            .map(|_| {
+                lang.t(if self.settings_save.awaiting_read() {
+                    "ui.settings_read_retrying"
+                } else {
+                    "ui.settings_save_retrying"
+                })
+            })
             .or_else(|| update.as_ref().map(|(text, _)| text.as_str()))
             .or_else(|| self.toast.as_ref().map(|(text, _)| text.as_str()))
             .unwrap_or_else(|| lang.t("ui.changes_apply_and_save_automatically"));

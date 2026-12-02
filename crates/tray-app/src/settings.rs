@@ -298,21 +298,20 @@ impl Settings {
         tm_store::data_dir().join("settings.conf")
     }
 
-    /// 读配置。文件不存在、读不了、内容坏了，统统返回默认值。
-    pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
-            Ok(text) => Self::parse(&text),
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log::error!(target: "tramoing::settings", "读取设置失败，使用默认值：{error}");
-                }
-                Self::default()
-            }
+    fn read_from(path: &std::path::Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
         }
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        tm_store::files::atomic_write(&Self::path(), self.serialize().as_bytes())
+    /// Read-only commands can still display messages using the default language.
+    pub fn load() -> Self {
+        Self::read_from(&Self::path()).unwrap_or_else(|error| {
+            log::error!(target: "tramoing::settings", "读取设置失败，暂用默认值：{error}");
+            Self::default()
+        })
     }
 
     pub fn is_pinned(&self, app: &str) -> bool {
