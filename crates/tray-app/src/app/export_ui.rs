@@ -33,7 +33,7 @@ pub(super) fn show(
         .frame(
             egui::Frame::NONE
                 .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.border))
+                .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(10)
                 .inner_margin(6)
                 .shadow(egui::epaint::Shadow {

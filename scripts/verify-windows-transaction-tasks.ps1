@@ -54,7 +54,12 @@ try {
         if ($testState -eq 'running') { $null = $task.Run($null); Wait-State $task 4 }
         if ($testState -eq 'missing-file') { Move-Item -LiteralPath $exe -Destination "$exe.bak" }
         $oldSecurity = $task.GetSecurityDescriptor(7)
+        $oldPrincipal = $task.Definition.Principal.UserId
         Invoke-TaskTransaction $folder Capture $directory $state
+        $captured = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($state))
+        if (@($captured).Count -ne 1 -or $captured[0].Name -ne $name) {
+            throw "Missing original task in snapshot: $testState"
+        }
         Invoke-TaskTransaction $folder StopOriginal $directory $state
         # Exercise the file-only rollback first: only originally running tasks resume.
         Invoke-TaskTransaction $folder Resume $directory $state
@@ -72,7 +77,7 @@ try {
         Wait-State $task $expected
         if ($task.Definition.RegistrationInfo.Description -ne 'Original test definition' -or
             $task.GetSecurityDescriptor(7) -cne $oldSecurity -or
-            $task.Definition.Principal.UserId -ne $definition.Principal.UserId) {
+            $task.Definition.Principal.UserId -ne $oldPrincipal) {
             throw "Failed to restore task definition, principal or ACL: $testState"
         }
         Stop-TaskInstances $task

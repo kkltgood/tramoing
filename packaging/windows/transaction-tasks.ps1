@@ -73,7 +73,8 @@ function Assert-ProtectedPath([string]$Path, [bool]$CreateDirectory = $false, [b
 }
 
 function Get-TaskRecord($folder, [string]$name) {
-    try { $folder.GetTask($name) }
+    # Return one COM object without asking PowerShell to enumerate it.
+    try { return ,($folder.GetTask($name)) }
     catch {
         # Windows PowerShell wraps COM HRESULTs in MethodInvocationException.
         if ($_.Exception.GetBaseException().HResult -eq -2147024894) { return $null }
@@ -138,9 +139,13 @@ function Invoke-TaskTransaction($folder, [string]$Operation, [string]$InstallDir
         [IO.File]::WriteAllText($StatePath, (ConvertTo-Json -InputObject @($saved) -Depth 4))
         return
     }
-    $records = @(ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($StatePath)) | Where-Object { $_ })
+    # Windows PowerShell 5.1 emits a JSON array as one pipeline object. Assign
+    # it directly before enumerating, so a single saved task stays addressable.
+    $records = @{}
+    $savedTasks = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($StatePath))
+    foreach ($record in $savedTasks) { $records.Add($record.Name, $record) }
     foreach ($name in $helpers.Keys) {
-        $previous = $records | Where-Object Name -eq $name
+        $previous = $records[$name]
         $task = Get-TaskRecord $folder $name
         if ($Operation -eq 'StopOriginal') {
             if ($previous -and $previous.Running) { Stop-TaskInstances $task }
