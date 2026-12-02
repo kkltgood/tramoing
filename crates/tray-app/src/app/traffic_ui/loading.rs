@@ -30,7 +30,7 @@ pub(super) fn show(ui: &mut egui::Ui, p: &Palette, lang: Lang) {
     );
 
     let guides = rect.shrink2(egui::vec2(4.0, 14.0));
-    let stroke = Stroke::new(0.8, mix(p.surface, p.border, 0.7));
+    let stroke = Stroke::new(0.8_f32, mix(p.surface, p.border, 0.7));
     for y in [guides.top(), guides.center().y, guides.bottom()] {
         painter.hline(guides.x_range(), y, stroke);
     }
@@ -45,7 +45,7 @@ pub(super) fn show(ui: &mut egui::Ui, p: &Palette, lang: Lang) {
     painter.circle_stroke(
         spinner.center(),
         indicator_size / 2.0 - 2.0,
-        Stroke::new(1.5, p.border),
+        Stroke::new(1.5_f32, p.border),
     );
     if ui.style().animation_time > 0.0 {
         egui::Spinner::new().color(p.accent).paint_at(ui, spinner);

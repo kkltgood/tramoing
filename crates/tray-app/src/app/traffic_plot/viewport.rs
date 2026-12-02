@@ -172,7 +172,7 @@ impl Viewport {
                 )
                 .min_size(egui::vec2(26.0, ZOOM_BAR_HEIGHT))
                 .fill(p.chip)
-                .stroke(egui::Stroke::new(1.0, p.border))
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
                 .corner_radius(6);
                 if ui.add_enabled(self.zoomed(), reset).clicked() {
                     *self = Self {

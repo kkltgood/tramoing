@@ -105,7 +105,7 @@ fn show_history(
                     let (line, _) =
                         ui.allocate_exact_size(Vec2::new(14.0, 10.0), egui::Sense::hover());
                     let points = [line.left_center(), line.right_center()];
-                    let stroke = Stroke::new(2.0, color);
+                    let stroke = Stroke::new(2.0_f32, color);
                     if dashed {
                         ui.painter()
                             .extend(egui::Shape::dashed_line(&points, stroke, 4.5, 2.5));

@@ -161,7 +161,7 @@ pub(super) fn show(
     {
         let pos = egui::pos2(plot.left() - 7.0 - label.size().x, y - label.size().y / 2.0);
         painter.galley(pos, label, p.unit);
-        painter.hline(plot.x_range(), y, Stroke::new(0.8, p.border));
+        painter.hline(plot.x_range(), y, Stroke::new(0.8_f32, p.border));
     }
     let minutes = range.hours() * 60;
     for (fraction, align) in [
@@ -215,7 +215,7 @@ pub(super) fn show(
     for line in lines {
         let mut offset = visible.start;
         let dashed = line.traffic == Traffic::Upload;
-        let stroke = Stroke::new(if dashed { 1.6 } else { 2.0 }, line.color);
+        let stroke = Stroke::new(if dashed { 1.6_f32 } else { 2.0_f32 }, line.color);
         for run in
             line.buckets[visible.clone()].chunk_by(|left, right| left.is_some() == right.is_some())
         {
@@ -253,7 +253,7 @@ pub(super) fn show(
     painter.vline(
         position(index, 0).x.clamp(plot.left(), plot.right()),
         plot.y_range(),
-        Stroke::new(1.0, p.subtext),
+        Stroke::new(1.0_f32, p.subtext),
     );
     let mut values = Vec::new();
     for line in lines {
@@ -336,7 +336,7 @@ pub(super) fn show(
     painter.rect_stroke(
         readout,
         5.0,
-        Stroke::new(1.0, p.border),
+        Stroke::new(1.0_f32, p.border),
         egui::StrokeKind::Inside,
     );
     let mut pos = readout.min + egui::vec2(7.0, 4.0);

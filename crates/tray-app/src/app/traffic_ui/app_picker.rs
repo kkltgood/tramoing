@@ -53,7 +53,7 @@ pub(super) fn show(
         8.0,
         p.surface,
         Stroke::new(
-            1.0,
+            1.0_f32,
             if was_open || button.hovered() {
                 p.accent
             } else {
@@ -78,7 +78,7 @@ pub(super) fn show(
             chevron + egui::vec2(0.0, 2.0 * direction),
             chevron + egui::vec2(3.5, -1.5 * direction),
         ],
-        Stroke::new(1.3, p.subtext),
+        Stroke::new(1.3_f32, p.subtext),
     ));
     if !was_open {
         button.clone().on_hover_text(if selected.len() == 1 {
@@ -99,7 +99,7 @@ pub(super) fn show(
         .fill(p.surface)
         .inner_margin(MENU_INSET)
         .corner_radius(9)
-        .stroke(Stroke::new(1.0, p.border));
+        .stroke(Stroke::new(1.0_f32, p.border));
     egui::Popup::from_toggle_button_response(&button)
         .id(popup_id)
         .align(egui::RectAlign::BOTTOM_END)
@@ -262,7 +262,7 @@ fn draw_tile(
                     center + egui::vec2(-0.5, 1.6),
                     center + egui::vec2(2.4, -1.7),
                 ],
-                Stroke::new(1.2, p.on_selection),
+                Stroke::new(1.2_f32, p.on_selection),
             ));
         }
         let mut caption = rect.shrink2(egui::vec2(2.0, 2.0));
