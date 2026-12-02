@@ -94,10 +94,12 @@ try {
     $action.Path = Join-Path $directory 'unexpected.exe'
     $null = $folder.RegisterTaskDefinition($name, $definition, 6, $identity.User.Value, $null, 3, $sddl)
     Expect-Rejection { Invoke-TaskTransaction $folder Capture $directory $state }
-    $acl = Get-Acl -LiteralPath $exe
+    $writable = Join-Path $directory 'writable.exe'
+    [IO.File]::WriteAllText($writable, 'ACL test fixture')
+    $acl = Get-Acl -LiteralPath $writable
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'), 'Modify', 'Allow'))
-    Set-Acl -LiteralPath $exe -AclObject $acl
-    Expect-Rejection { Assert-ProtectedPath $exe }
+    Set-Acl -LiteralPath $writable -AclObject $acl
+    Expect-Rejection { Assert-ProtectedPath $writable }
     Write-Output 'PASS untrusted helper action and writable executable rejection'
 } catch {
     $testFailed = $true
@@ -108,7 +110,25 @@ try {
             foreach ($task in $folder.GetTasks(1)) { Stop-TaskInstances $task; $folder.DeleteTask($task.Name, 0) }
             $root.DeleteFolder($folderName, 0)
         }
-        if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
+        if (Test-Path -LiteralPath $directory) {
+            # Scheduler can report a stopped task while the launched process
+            # still has its image mapped. Only the unique fixture may be stopped.
+            foreach ($worker in @(Get-Process -Name 'tramoing-helper' -ErrorAction SilentlyContinue)) {
+                try {
+                    if ($worker.Path -ne $exe -or $worker.HasExited) { continue }
+                    $worker.Kill()
+                    if (-not $worker.WaitForExit(10000)) { throw "Fixture process did not exit: $($worker.Id)" }
+                } finally { $worker.Dispose() }
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            while (Test-Path -LiteralPath $directory) {
+                try { Remove-Item -LiteralPath $directory -Recurse -Force }
+                catch {
+                    if ([DateTime]::UtcNow -ge $deadline) { throw }
+                    Start-Sleep -Milliseconds 200
+                }
+            }
+        }
     } catch {
         if (-not $testFailed) { throw }
         Write-Warning "Cleanup also failed: $_"
