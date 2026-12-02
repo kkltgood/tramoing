@@ -23,13 +23,19 @@ $service.Connect()
 $root = $service.GetFolder('\')
 $folderName = 'Tramoing-test-' + [guid]::NewGuid().ToString('N')
 $folder = $null
+$testFailed = $false
 try {
     Assert-ProtectedPath $directory $true
     $folder = $root.CreateFolder($folderName)
     $name = 'TramoingHelper'
     $exe = Join-Path $directory 'tramoing-helper.exe'
     # No triggers and only a fixed test harness which sleeps until stopped.
-    Add-Type -TypeDefinition 'public class Worker { public static void Main() { System.Threading.Thread.Sleep(60000); } }' -OutputType ConsoleApplication -OutputAssembly $exe
+    # Add-Type loads the assembly into this PowerShell process and locks the EXE.
+    $source = Join-Path $directory 'Worker.cs'
+    [IO.File]::WriteAllText($source, 'public class Worker { public static void Main() { System.Threading.Thread.Sleep(60000); } }')
+    $framework = [Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()
+    & (Join-Path $framework 'csc.exe') /nologo /target:exe "/out:$exe" $source
+    if ($LASTEXITCODE -ne 0) { throw "Cannot compile task fixture (csc exit $LASTEXITCODE)" }
     $definition = $service.NewTask(0)
     $definition.Principal.UserId = $identity.User.Value
     $definition.Principal.LogonType = 3
@@ -93,10 +99,18 @@ try {
     Set-Acl -LiteralPath $exe -AclObject $acl
     Expect-Rejection { Assert-ProtectedPath $exe }
     Write-Output 'PASS untrusted helper action and writable executable rejection'
+} catch {
+    $testFailed = $true
+    throw
 } finally {
-    if ($folder) {
-        foreach ($task in $folder.GetTasks(1)) { Stop-TaskInstances $task; $folder.DeleteTask($task.Name, 0) }
-        $root.DeleteFolder($folderName, 0)
+    try {
+        if ($folder) {
+            foreach ($task in $folder.GetTasks(1)) { Stop-TaskInstances $task; $folder.DeleteTask($task.Name, 0) }
+            $root.DeleteFolder($folderName, 0)
+        }
+        if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
+    } catch {
+        if (-not $testFailed) { throw }
+        Write-Warning "Cleanup also failed: $_"
     }
-    if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
 }
