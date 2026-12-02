@@ -6,10 +6,12 @@ SilentInstall silent
 !include "FileFunc.nsh"
 !define APP_EXE "tramoing.exe"
 !define HELPER_EXE "tramoing-helper.exe"
+!include "..\legacy.nsh"
 !include "..\transaction.nsh"
 Name "Tramoing payload transaction regression"
 OutFile "${TEST_OUTPUT}"
 Var TestCase
+Var TestPreviousHelper
 Var TestBlockHandle
 
 Function .onInit
@@ -43,7 +45,7 @@ FunctionEnd
 
 Function RestoreTransactionHelper
   ${If} $TxnHelperStopped == 1
-  ${AndIf} $TxnPreviousHelper != ""
+  ${AndIf} $TestPreviousHelper != ""
     WriteINIStr "$EXEDIR\result.ini" "test" "restored_helper" "1"
   ${EndIf}
 FunctionEnd
@@ -60,9 +62,9 @@ Section
     Call FailInstallTransaction
   ${EndIf}
   IfFileExists "$INSTDIR\${HELPER_EXE}" 0 +2
-    StrCpy $TxnPreviousHelper "${HELPER_EXE}"
-  IfFileExists "$INSTDIR\traffic-helper.exe" 0 +2
-    StrCpy $TxnPreviousHelper "traffic-helper.exe"
+    StrCpy $TestPreviousHelper "${HELPER_EXE}"
+  IfFileExists "$INSTDIR\${LEGACY_HELPER_EXE}" 0 +2
+    StrCpy $TestPreviousHelper "${LEGACY_HELPER_EXE}"
   StrCpy $TxnHelperStopped 1
   ${If} $TestCase == "missing-staged"
     Delete "$TxnDir\new\${HELPER_EXE}"

@@ -65,6 +65,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
           }
           ./scripts/verify-sensors-installer.ps1
+      - name: Verify Windows installer rollback
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/verify-windows-transaction.ps1
       - name: Check macOS packaging script syntax
         if: runner.os == 'macOS'
         run: |

@@ -12,7 +12,6 @@ Var TxnRollbackFailed
 Var TxnFilesRollbackFailed
 Var TxnHelperAttempted
 Var TxnHelperStopped
-Var TxnPreviousHelper
 Var TxnOldMain
 Var TxnOldHelper
 Var TxnOldLicense
@@ -150,6 +149,7 @@ Function CleanupInstallTransaction
   Delete "$TxnDir\old\${HELPER_EXE}"
   Delete "$TxnDir\old\LICENSE"
   Delete "$TxnDir\old\uninstall.exe"
+  Delete "$TxnDir\tasks.json"
   RMDir "$TxnDir\new"
   RMDir "$TxnDir\old"
   RMDir "$TxnDir"

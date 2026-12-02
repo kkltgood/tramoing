@@ -9,6 +9,7 @@ if (-not $MakeNsis) {
     }
 }
 if (-not $MakeNsis) { throw 'NSIS 3 is required to verify payload rollback.' }
+& (Join-Path $PSScriptRoot 'verify-windows-transaction-tasks.ps1')
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $testRoot = Join-Path $repository ('target\transaction-test-' + [guid]::NewGuid().ToString('N'))
 $payload = Join-Path $testRoot 'payload'
@@ -39,7 +40,7 @@ foreach ($case in @('success', 'fresh-success', 'backup-locked', 'missing-staged
             $oldName = $entry.Key
             if ($case -eq 'legacy-failed') {
                 if ($oldName -eq 'tramoing.exe') { $oldName = 'traffic-monitor.exe' }
-                if ($oldName -eq 'tramoing-helper.exe') { $oldName = 'traffic-helper.exe' }
+                if ($oldName -eq 'tramoing-helper.exe') { $oldName = 'tm-helper.exe' }
             }
             [IO.File]::WriteAllText((Join-Path $installed $oldName), "old $($entry.Value)")
         }
@@ -84,7 +85,7 @@ foreach ($case in @('success', 'fresh-success', 'backup-locked', 'missing-staged
             $path = Join-Path $installed $entry.Key
             if ($case -eq 'legacy-failed' -and $entry.Key -in @('tramoing.exe', 'tramoing-helper.exe')) {
                 Assert-That (-not (Test-Path -LiteralPath $path)) "Legacy failure retained new payload: $($entry.Key)"
-                $oldName = if ($entry.Key -eq 'tramoing.exe') { 'traffic-monitor.exe' } else { 'traffic-helper.exe' }
+                $oldName = if ($entry.Key -eq 'tramoing.exe') { 'traffic-monitor.exe' } else { 'tm-helper.exe' }
                 Assert-That ([IO.File]::ReadAllText((Join-Path $installed $oldName)) -eq "old $($entry.Value)") "Changed legacy payload: $oldName"
             } elseif ($fresh -and -not $success) {
                 Assert-That (-not (Test-Path -LiteralPath $path)) "Fresh failure left a partial installation: $($entry.Key)"

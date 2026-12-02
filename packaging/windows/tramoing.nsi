@@ -156,39 +156,30 @@ Function LaunchApp
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
 FunctionEnd
 
-; Undo registration before restoring binaries, otherwise a newly started helper
-; can retain an executable lock. Never remove persistent network-block rules.
+!macro MANAGE_TASKS OPERATION
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\transaction-tasks.ps1" -Operation ${OPERATION} -InstallDir "$INSTDIR" -StatePath "$TxnDir\tasks.json"'
+  Pop $0
+!macroend
+
 Function StopChangedTransactionHelper
   ${If} $TxnHelperAttempted == 1
-    nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /End /TN "${TASK_NAME}"'
-    Pop $0
-    nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM "${HELPER_EXE}" /F'
-    Pop $0
-    Sleep 500
-    ${If} $TxnPreviousHelper != "${HELPER_EXE}"
-      ; Fresh installs and legacy rollbacks must not retain a task pointing at
-      ; the removed new helper. The legacy helper restores its own task below.
-      nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /Query /TN "${TASK_NAME}"'
-      Pop $0
-      ${If} $0 == 0
-        nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /Delete /TN "${TASK_NAME}" /F'
-        Pop $0
-        ${If} $0 != 0
-          StrCpy $TxnRollbackFailed 1
-        ${EndIf}
-      ${EndIf}
+    !insertmacro MANAGE_TASKS StopReplacement
+    ${If} $0 != 0
+      StrCpy $TxnRollbackFailed 1
     ${EndIf}
   ${EndIf}
 FunctionEnd
 
 Function RestoreTransactionHelper
   ${If} $TxnHelperStopped == 1
-  ${AndIf} $TxnPreviousHelper != ""
-    StrCpy $0 -1
-    ExecWait '"$INSTDIR\$TxnPreviousHelper" --install' $0
+    ${If} $TxnHelperAttempted == 1
+      !insertmacro MANAGE_TASKS Restore
+    ${Else}
+      !insertmacro MANAGE_TASKS Resume
+    ${EndIf}
     ${If} $0 != 0
       StrCpy $TxnRollbackFailed 1
-      DetailPrint "旧版文件已恢复，但采集助手重新注册失败（$0）。"
+      DetailPrint "旧版计划任务尚未完全恢复，原定义已保留在备份目录。"
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -199,6 +190,13 @@ Section "-升级准备：暂存文件并关闭旧进程" SEC_PRE
   SectionIn RO
   Call AcquireDependencyInstallMutex
   Call WaitForUpdateParent
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\transaction-tasks.ps1 "transaction-tasks.ps1"
+  !insertmacro MANAGE_TASKS CheckDirectory
+  ${If} $0 != 0
+    SetErrorLevel 1
+    Abort "安装目录必须位于本机受保护的位置，例如 Program Files。请检查目录的所有者、写入权限及重解析点。"
+  ${EndIf}
   Call BeginInstallTransaction
   ; Decompression and disk-space errors happen before any old file is changed.
   ClearErrors
@@ -211,13 +209,11 @@ Section "-升级准备：暂存文件并关闭旧进程" SEC_PRE
     StrCpy $TxnError "暂存新版安装文件失败，原程序尚未替换。"
     Call FailInstallTransaction
   ${EndIf}
-  StrCpy $TxnPreviousHelper ""
-  IfFileExists "$INSTDIR\${HELPER_EXE}" 0 +3
-    StrCpy $TxnPreviousHelper "${HELPER_EXE}"
-    Goto previous_helper_known
-  IfFileExists "$INSTDIR\${LEGACY_HELPER_EXE}" 0 previous_helper_known
-    StrCpy $TxnPreviousHelper "${LEGACY_HELPER_EXE}"
-  previous_helper_known:
+  !insertmacro MANAGE_TASKS Capture
+  ${If} $0 != 0
+    StrCpy $TxnError "无法安全保存原采集任务，请查看安装详情并检查任务定义和安装目录。"
+    Call FailInstallTransaction
+  ${EndIf}
   DetailPrint "正在关闭旧的 Tramoing 进程..."
   !insertmacro STOP_UI "${APP_EXE}"
   !insertmacro STOP_UI "${LEGACY_APP_EXE}"
@@ -225,10 +221,11 @@ Section "-升级准备：暂存文件并关闭旧进程" SEC_PRE
   ; 计划任务在登录时以最高权限拉起助手，先让它退下来，避免拷贝期间
   ; 任务调度器又把旧 exe 拉起来重新占住文件。
   StrCpy $TxnHelperStopped 1
-  nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /End /TN "${TASK_NAME}"'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /End /TN "${LEGACY_TASK_NAME}"'
-  Pop $0
+  !insertmacro MANAGE_TASKS StopOriginal
+  ${If} $0 != 0
+    StrCpy $TxnError "无法停止原采集任务。"
+    Call FailInstallTransaction
+  ${EndIf}
 
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM "${HELPER_EXE}" /F'
   Pop $0
