@@ -46,6 +46,7 @@ function fixture(t, { existing, failUpload, notes, component = false } = {}) {
   const events = [];
   const created = [];
   const uploaded = new Map();
+  const latestChanges = [];
   const release = {
     id: 42, tag_name: tag, draft: true, body: '测试发布说明', assets: [],
     html_url: `https://github.com/kkltgood/tramoing/releases/tag/${tag}`,
@@ -62,7 +63,9 @@ function fixture(t, { existing, failUpload, notes, component = false } = {}) {
       async listReleases() {},
       async createRelease(input) {
         assert.equal(input.draft, true);
+        assert.notEqual(input.make_latest, 'true', 'draft creation must not promote the release');
         if (input.tag_name.startsWith('sensors-')) {
+          assert.equal(input.make_latest, 'false');
           events.push('create:component');
           return { data: { id: 43, draft: true, assets: [] } };
         }
@@ -84,7 +87,11 @@ function fixture(t, { existing, failUpload, notes, component = false } = {}) {
       },
       async updateRelease(input) {
         assert.equal(input.draft, false);
+        if (input.make_latest === 'true') {
+          latestChanges.push({ release_id: input.release_id, uploaded: uploaded.size });
+        }
         if (input.release_id === 43) {
+          assert.equal(input.make_latest, 'false');
           events.push('publish:component');
           return { data: { id: 43, draft: false } };
         }
@@ -96,7 +103,7 @@ function fixture(t, { existing, failUpload, notes, component = false } = {}) {
   };
   const core = { notice() {}, summary: { addLink() { return { async write() {} }; } } };
   return {
-    directory, packages, uploaded, events, created, componentName,
+    directory, packages, uploaded, events, created, componentName, latestChanges,
     run: () => publishRelease({
       github, core, context: { repo: { owner: 'kkltgood', repo: 'tramoing' } }, directory, version, tag, notesFile,
       requireComponent: component,
@@ -132,12 +139,14 @@ test('publishes four distinct architecture packages with verified bytes and comp
   }
 });
 
-test('publishes the pinned component before exposing a main release that needs it', async t => {
+test('publishes the pinned component first and promotes only the complete main release to latest', async t => {
   const f = fixture(t, { component: true });
   await f.run();
   assert.ok(f.events.indexOf('publish:component') < f.events.indexOf('create'));
   assert.equal(f.events.at(-1), 'publish');
   assert.equal(f.uploaded.size, 9, 'main releases do not duplicate component assets');
+  assert.deepEqual(f.latestChanges, [{ release_id: 42, uploaded: 9 }],
+    'only the main release may become latest, after all nine assets have uploaded');
 });
 
 test('component upload failure prevents publishing the main program', async t => {
@@ -188,6 +197,7 @@ test('leaves an incomplete upload as a draft', async t => {
   const f = fixture(t, { failUpload: 'latest.json' });
   await assert.rejects(f.run(), /Upload interrupted/);
   assert.ok(!f.events.includes('publish'));
+  assert.deepEqual(f.latestChanges, [], 'an interrupted upload must leave the previous latest release in place');
 });
 
 test('does not modify an already published release', async t => {

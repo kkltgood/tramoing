@@ -95,7 +95,7 @@ module.exports = async function publishRelease({
     });
   }
   const published = (await github.rest.repos.updateRelease({
-    owner, repo, release_id: release.id, draft: false, make_latest: 'legacy',
+    owner, repo, release_id: release.id, draft: false, make_latest: 'true',
   })).data;
   core.notice(`Published ${published.html_url}`);
   await core.summary.addLink(`Tramoing ${tag}`, published.html_url).write();
