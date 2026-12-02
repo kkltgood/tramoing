@@ -6,6 +6,8 @@ mod export_ui;
 mod game_overlay_ui;
 #[cfg(any(windows, test))]
 mod sensor_progress;
+mod traffic_plot;
+mod traffic_ui;
 mod update_ui;
 
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -324,6 +326,9 @@ pub struct App {
     view: View,
     connection_app: Option<AppKey>,
     settings_tab: SettingsTab,
+    traffic_apps: traffic_ui::SelectedApps,
+    traffic_range: engine::UsageRange,
+    traffic_viewport: traffic_plot::Viewport,
     settings_transition: Option<(SettingsTab, Instant)>,
     /// 切页动画：`(从哪一页切过来的, 开始时刻)`，播完就清空。
     ///
@@ -554,6 +559,9 @@ impl App {
                 View::Main
             },
             settings_tab: SettingsTab::default(),
+            traffic_apps: Default::default(),
+            traffic_range: engine::UsageRange::default(),
+            traffic_viewport: Default::default(),
             connection_app: None,
             settings_transition: None,
             // 首帧不播过渡：从托盘点开就直接是目标页
@@ -668,6 +676,8 @@ impl App {
                     Ok("settings-statistics") => {
                         app.view = View::Settings;
                         app.settings_tab = SettingsTab::Statistics;
+                        app.traffic_apps =
+                            [("Atlas Sync".into(), 0), ("Lumen Browser".into(), 1)].into();
                     }
                     #[cfg(windows)]
                     Ok("settings-overlay" | "settings-overlay-color") => {
@@ -1375,6 +1385,15 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.traffic_history_visible()
+            && self.error_prompt.is_none()
+            && !self.has_update_prompt()
+        {
+            self.traffic_viewport.capture_input(ctx, input);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         crate::windows_panel::prepare(_frame);
@@ -1639,6 +1658,9 @@ impl eframe::App for App {
         }
 
         self.draw(ctx);
+        if !self.traffic_history_visible() {
+            self.rx.usage_history(None);
+        }
         // Draw first so a slider's final release position is included in this
         // single save. Keyboard edits and ordinary toggles commit immediately.
         #[cfg(windows)]
@@ -2452,6 +2474,8 @@ impl App {
         lang: Lang,
         changed: &mut bool,
     ) {
+        self.traffic_history_group(ui, p, lang);
+        ui.add_space(8.0);
         settings_group(
             ui,
             p,
@@ -3170,15 +3194,6 @@ impl App {
     /// 速率固定列并右对齐；应用名使用剩余宽度按真实字体省略。
     fn row(&mut self, ui: &mut egui::Ui, r: &AppRate, p: &Palette) {
         let name = pretty_name(r.app.as_str());
-        // 系统守护进程没有 `.app`，NSWorkspace 什么都取不到：走齿轮，
-        // 也就不用把它们排进后台队列白跑一趟
-        let service = tm_core::is_system_service(r.app.as_str());
-        let tex = if service {
-            None
-        } else {
-            self.icons.get(r.app.as_str())
-        };
-        let dark = p.dark;
 
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_BOX_H), egui::Sense::hover());
@@ -3224,22 +3239,7 @@ impl App {
             ),
             Vec2::splat(icons::ICON_PT),
         );
-        if service {
-            let gear = self.icons.service_icon();
-            service_badge(painter, icon, &gear, p, dark);
-        } else {
-            match tex {
-                Some(t) => {
-                    painter.image(
-                        t.id(),
-                        icon,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                None => badge(painter, icon, &name, dark),
-            }
-        }
+        paint_app_icon(&mut self.icons, painter, icon, Some(r.app.as_str()), p);
 
         // 两列速率的右边界：先定数字，名字再去吃剩下的宽度
         let tx_right = right;
@@ -5140,15 +5140,62 @@ fn empty_note(ui: &mut egui::Ui, text: &str, area_h: f32, p: &Palette) {
         .galley(pos, galley, p.subtext);
 }
 
-/// 拿不到真实图标时的字母块。
-fn badge(painter: &egui::Painter, rect: egui::Rect, name: &str, dark: bool) {
-    let c = icons::tile_color(name);
+/// 只为可见条目请求系统图标。全部应用显示网格，系统服务显示齿轮。
+fn paint_app_icon(
+    icons: &mut IconSet,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    key: Option<&str>,
+    p: &Palette,
+) {
+    if !painter.is_visible() || !rect.intersect(painter.clip_rect()).is_positive() {
+        return;
+    }
+    let scale = rect.width().min(rect.height()) / icons::ICON_PT;
+    let corner = 6.0 * scale;
+    let Some(key) = key else {
+        let side = rect.width().min(rect.height());
+        let tile = Vec2::splat(side * 0.36);
+        for dx in [-0.22, 0.22] {
+            for dy in [-0.22, 0.22] {
+                let center = rect.center() + Vec2::new(dx, dy) * side;
+                painter.rect_filled(
+                    egui::Rect::from_center_size(center, tile),
+                    side * 0.10,
+                    p.accent,
+                );
+            }
+        }
+        return;
+    };
+    if tm_core::is_system_service(key) {
+        let bg = mix(p.unit, p.surface, if p.dark { 0.50 } else { 0.30 });
+        painter.rect_filled(rect, corner, bg);
+        painter.image(
+            icons.service_icon().id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::from_rgb(241, 245, 255),
+        );
+        return;
+    }
+    if let Some(icon) = icons.get(key) {
+        painter.image(
+            icon.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+    let name = pretty_name(key);
+    let c = icons::tile_color(&name);
     surface::gradient(
         painter,
         rect,
-        6.0,
+        corner,
         mix(c, Color32::WHITE, 0.12),
-        mix(c, Color32::BLACK, if dark { 0.25 } else { 0.10 }),
+        mix(c, Color32::BLACK, if p.dark { 0.25 } else { 0.10 }),
     );
     let initial = name
         .chars()
@@ -5159,30 +5206,8 @@ fn badge(painter: &egui::Painter, rect: egui::Rect, name: &str, dark: bool) {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         initial,
-        egui::FontId::proportional(16.0),
+        egui::FontId::proportional(16.0 * scale),
         Color32::WHITE,
-    );
-}
-
-/// 系统服务的图标：中性灰底 + 齿轮。
-///
-/// 不走 [`badge`] 的彩色：那套颜色的语义是「某个应用」，系统服务恰恰要看起来
-/// 不属于任何应用。用中性灰底加一只
-/// 齿轮，扫一眼就知道这行是 `mDNSResponder` 那种后台东西，不是装的应用。
-fn service_badge(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    gear: &egui::TextureHandle,
-    p: &Palette,
-    dark: bool,
-) {
-    let bg = mix(p.unit, p.surface, if dark { 0.50 } else { 0.30 });
-    painter.rect_filled(rect, CornerRadius::same(6), bg);
-    painter.image(
-        gear.id(),
-        rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        Color32::from_rgb(241, 245, 255),
     );
 }
 

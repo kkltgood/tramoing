@@ -264,23 +264,25 @@ impl Default for Settings {
     }
 }
 
+pub(crate) fn local_time(seconds: i64) -> Option<libc::tm> {
+    let timestamp = seconds as libc::time_t;
+    if i128::from(timestamp) != i128::from(seconds) {
+        return None;
+    }
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    #[cfg(unix)]
+    let valid = unsafe { !libc::localtime_r(&timestamp, &mut local).is_null() };
+    #[cfg(windows)]
+    let valid = unsafe { libc::localtime_s(&mut local, &timestamp) == 0 };
+    valid.then_some(local)
+}
+
 impl Settings {
     pub(crate) fn last_check_local_time(&self) -> Option<String> {
         if self.last_check <= 0 {
             return None;
         }
-        let timestamp = self.last_check as libc::time_t;
-        if i128::from(timestamp) != i128::from(self.last_check) {
-            return None;
-        }
-        let mut local: libc::tm = unsafe { std::mem::zeroed() };
-        #[cfg(unix)]
-        let valid = unsafe { !libc::localtime_r(&timestamp, &mut local).is_null() };
-        #[cfg(windows)]
-        let valid = unsafe { libc::localtime_s(&mut local, &timestamp) == 0 };
-        if !valid {
-            return None;
-        }
+        let local = local_time(self.last_check)?;
         let year = local
             .tm_year
             .checked_add(1900)

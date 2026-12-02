@@ -10,7 +10,7 @@ const PRUNE_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// Include the current partial minute and 1,439 preceding minute buckets.
 /// Both ends are fixed from one wall-clock reading; future buckets are excluded.
-fn day_range(now: i64) -> (i64, i64) {
+pub(super) fn day_range(now: i64) -> (i64, i64) {
     let minute = now.div_euclid(60) * 60;
     (minute.saturating_sub(86_340), minute.saturating_add(60))
 }

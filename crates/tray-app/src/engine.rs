@@ -231,16 +231,26 @@ pub struct Snapshot {
 
 pub mod connections;
 mod history;
+mod usage;
+pub use usage::{UsageHistory, UsageRange, USAGE_MINUTE_SECS};
 
 /// App 持有线程所有权。正常退出时通知停止、提交最后一批，再回收采集器。
 pub struct Engine {
     latest: Arc<Mutex<Option<Snapshot>>>,
+    usage: usage::Requests,
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
     pub connections: connections::Requests,
 }
 
 impl Engine {
+    pub fn usage_history(
+        &self,
+        range: Option<UsageRange>,
+    ) -> Option<Result<Arc<UsageHistory>, String>> {
+        self.usage.read(range, unix_now())
+    }
+
     pub fn try_recv(&self) -> Result<Snapshot, mpsc::TryRecvError> {
         self.latest.lock().unwrap().take().ok_or_else(|| {
             if self
@@ -416,6 +426,8 @@ where
     // UI 只需要最新快照。隐藏窗口或主线程暂时阻塞时不积压整小时的应用列表。
     let latest = Arc::new(Mutex::new(None));
     let output = latest.clone();
+    let usage = usage::Requests::default();
+    let usage_worker = usage.clone();
     let connections = connections::Requests::default();
     let mut connection_worker = connections::Worker::new(connections.clone());
     let (stop, stop_rx) = mpsc::channel();
@@ -521,7 +533,8 @@ where
                         .map_err(|e| e.to_string())
                 });
 
-                if last_flush.elapsed() >= FLUSH_EVERY {
+                let flush_due = last_flush.elapsed() >= FLUSH_EVERY;
+                if flush_due {
                     if store.is_none() {
                         match open_store(mock) {
                             Ok(s) => {
@@ -539,6 +552,7 @@ where
                     }
                     last_flush = Instant::now();
                 }
+                usage_worker.refresh(store.as_ref(), &history, unix_now(), flush_due);
                 // In-memory tracker cleanup is independent of retention changes
                 // and database retries, so those cannot amplify its scan cost.
                 if last_sweep.elapsed() >= Duration::from_secs(3600) {
@@ -598,6 +612,7 @@ where
         .expect("无法启动采样线程");
     Engine {
         latest,
+        usage,
         stop,
         worker: Some(worker),
         connections,
@@ -635,6 +650,12 @@ pub fn db_path() -> std::path::PathBuf {
 
 fn open_store(mock: bool) -> Result<Store, tm_store::StoreError> {
     if mock {
+        #[cfg(debug_assertions)]
+        if crate::ui_capture::enabled()
+            && std::env::var("TM_CAPTURE_STATE").as_deref() == Ok("settings-statistics")
+        {
+            return crate::ui_capture::statistics_store();
+        }
         Store::open_memory()
     } else {
         Store::open(&db_path())
@@ -1042,6 +1063,7 @@ mod tests {
         let (stop, _stopped) = mpsc::channel();
         let engine = Engine {
             latest,
+            usage: Default::default(),
             stop,
             worker: Some(worker),
             connections: Default::default(),

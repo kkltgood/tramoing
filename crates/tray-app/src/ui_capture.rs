@@ -12,6 +12,36 @@ pub fn enabled() -> bool {
         && std::env::var_os("TM_CAPTURE_PPM").is_some()
 }
 
+/// Seed the isolated statistics capture with two transfer patterns and two recording gaps.
+pub fn statistics_store() -> Result<tm_store::Store, tm_store::StoreError> {
+    use std::time::{Duration, SystemTime};
+    use tm_core::AppKey;
+
+    let mut store = tm_store::Store::open_memory()?;
+    let now = SystemTime::now();
+    let browser = AppKey::from("Lumen Browser");
+    let sync = AppKey::from("Atlas Sync");
+    let minutes = 24 * 60_u64;
+    for minute in 0..minutes {
+        if matches!(minute, 375..435 | 1080..1125) {
+            continue;
+        }
+        let peak = |center, width: u64| width.saturating_sub(minute.abs_diff(center)).pow(2);
+        let downloads =
+            600 + (minute / 4 % 9) * 32 + peak(255, 100) + 2 * peak(825, 120) + peak(1260, 75);
+        let uploads = 480 + (minute / 6 % 7) * 32 + peak(540, 95) + 2 * peak(990, 85);
+        let age = (minutes - 1 - minute) * 60;
+        store.add_deltas(
+            now - Duration::from_secs(age),
+            &[
+                (browser.clone(), downloads * 1024, downloads * 64),
+                (sync.clone(), uploads * 128, uploads * 1024),
+            ],
+        )?;
+    }
+    Ok(store)
+}
+
 /// Hold a reveal at a reproducible intermediate frame for visual QA.
 pub fn connection_reveal(progress: f32) -> f32 {
     if !enabled() {

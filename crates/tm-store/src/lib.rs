@@ -11,7 +11,7 @@
 //! 每 5 秒把这段时间内每个应用的字节增量累加进对应分钟的行。
 //! 存增量而不是累计值，查询时直接求和，不用处理「进程重启导致累计归零」。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -324,7 +324,7 @@ impl Store {
         ))
     }
 
-    /// 按桶聚合总量，用来画曲线。`bucket_secs` 例如 60（1 小时视图）或 3600（24 小时视图）。
+    /// 每 `bucket_secs` 秒汇总一次所有应用的流量。
     pub fn timeline(
         &self,
         from: i64,
@@ -351,6 +351,28 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// 按原始应用标识读取 `[from, to)` 的分钟记录，各应用的记录按时间排序。
+    pub fn app_timelines(
+        &self,
+        from: i64,
+        to: i64,
+    ) -> Result<BTreeMap<String, Vec<Bucket>>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            r#"SELECT app, minute, CAST(rx AS INTEGER), CAST(tx AS INTEGER)
+               FROM samples WHERE minute >= ?1 AND minute < ?2 ORDER BY minute"#,
+        )?;
+        let mut rows = stmt.query(params![from, to])?;
+        let mut timelines = BTreeMap::<String, Vec<Bucket>>::new();
+        while let Some(row) = rows.next()? {
+            timelines.entry(row.get(0)?).or_default().push(Bucket {
+                ts: row.get(1)?,
+                rx: row.get::<_, i64>(2)?.max(0) as u64,
+                tx: row.get::<_, i64>(3)?.max(0) as u64,
+            });
+        }
+        Ok(timelines)
     }
 
     /// 删掉 `before` 之前的数据，返回删除行数。
@@ -757,6 +779,43 @@ mod tests {
             .unwrap();
         assert_eq!(buckets.len(), 1, "都在同一小时内");
         assert_eq!(buckets[0].rx, 300);
+    }
+
+    #[test]
+    fn app_timelines_read_each_persisted_minute_and_exact_app_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("history.db");
+        let mut s = Store::open(&database).unwrap();
+        let a = "/A/Browser.app";
+        let b = "/B/Browser.app";
+        let start = 300;
+        let end = start + 86_400;
+        for (ts, key, rx, tx) in [
+            (start - 60, "before", 10, 20),
+            (start, a, 7, 13),
+            (start + 60, a, 4, 6),
+            (start + 60, b, 8, 0),
+            (start + 120, a, 0, 1),
+            (end - 60, a, 0, 14),
+            (end, "future", 15, 12),
+        ] {
+            s.add_deltas(at(ts), &[(app(key), rx, tx)]).unwrap();
+        }
+        drop(s);
+        let s = Store::open_read_only(&database).unwrap();
+        let timelines = s.app_timelines(start as i64, end as i64).unwrap();
+        assert_eq!(timelines.len(), 2);
+        let bucket = |ts, rx, tx| Bucket { ts, rx, tx };
+        assert_eq!(
+            timelines[a],
+            [
+                bucket(300, 7, 13),
+                bucket(360, 4, 6),
+                bucket(420, 0, 1),
+                bucket(86_640, 0, 14)
+            ]
+        );
+        assert_eq!(timelines[b], [bucket(360, 8, 0)]);
     }
 
     #[test]
