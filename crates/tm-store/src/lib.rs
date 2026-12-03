@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::{params, Connection, OpenFlags};
@@ -165,8 +165,15 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_busy_timeout(path, Duration::from_secs(5))
+    }
+
+    /// Background writers retry contention themselves, so they can use a short
+    /// lock deadline without changing the default for other callers.
+    pub fn open_with_busy_timeout(path: &Path, timeout: Duration) -> Result<Self, StoreError> {
         std::fs::create_dir_all(files::parent_dir(path))?;
         let conn = Connection::open(path)?;
+        conn.busy_timeout(timeout)?;
         let store = Self::from_connection(conn)?;
         store.migrate()?;
         // WAL 让「后台写入」和「界面查询」不会互相卡住
@@ -553,6 +560,29 @@ pub fn prepare_data_dir() -> Result<(), StoreError> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn background_writer_bounds_lock_wait_and_recovers_on_the_same_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let mut store = Store::open_with_busy_timeout(&path, Duration::from_millis(100)).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let records = [(AppKey::from("browser"), 123, 45)];
+        assert!(store
+            .add_deltas(UNIX_EPOCH + Duration::from_secs(120), &records)
+            .is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "background lock wait inherited the default five-second timeout"
+        );
+        other.execute_batch("ROLLBACK").unwrap();
+        store
+            .add_deltas(UNIX_EPOCH + Duration::from_secs(120), &records)
+            .unwrap();
+        assert_eq!(store.total_between(120, 180).unwrap(), (123, 45));
+    }
 
     #[test]
     fn csv_export_preserves_existing_files_and_cleans_failed_exports() {

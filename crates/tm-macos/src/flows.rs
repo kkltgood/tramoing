@@ -21,7 +21,7 @@
 //! 本机互访（浏览器 ↔ 本地 dev server）两端都不是代理，直接不计 —— 那部分
 //! 从来没上过网卡，不该出现在流量统计里。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use tm_core::AppKey;
 
@@ -330,9 +330,78 @@ pub struct FlowAccounting {
 /// 已先记到代理的外网字节用于抵消迟到的回环样本；先到的客户端样本等外网预算。
 #[derive(Debug, Default)]
 struct RelayLedger {
+    entries: VecDeque<RelayEntry>,
+}
+
+/// Credit and unmatched claims expire by their own sample age. Activity on the
+/// same proxy must not extend the lifetime of unrelated traffic from old frames.
+#[derive(Debug, Default)]
+struct RelayEntry {
+    frame: u64,
     credited: Bytes,
     pending: std::collections::BTreeMap<AppKey, Bytes>,
-    seen: u64,
+}
+
+impl RelayLedger {
+    fn expire(&mut self, frame: u64, keep: u64) {
+        self.entries.retain(|entry| {
+            frame.saturating_sub(entry.frame) <= keep
+                && (!entry.credited.is_zero() || !entry.pending.is_empty())
+        });
+    }
+
+    fn current(&mut self, frame: u64) -> &mut RelayEntry {
+        if self.entries.back().is_none_or(|entry| entry.frame != frame) {
+            self.entries.push_back(RelayEntry {
+                frame,
+                ..Default::default()
+            });
+        }
+        self.entries.back_mut().unwrap()
+    }
+
+    fn claim(&mut self, frame: u64, app: AppKey, mut bytes: Bytes) {
+        for entry in &mut self.entries {
+            let rx = bytes.rx.min(entry.credited.rx);
+            let tx = bytes.tx.min(entry.credited.tx);
+            entry.credited.rx -= rx;
+            entry.credited.tx -= tx;
+            bytes.rx -= rx;
+            bytes.tx -= tx;
+            if bytes.is_zero() {
+                return;
+            }
+        }
+        if !bytes.is_zero() {
+            self.current(frame)
+                .pending
+                .entry(app)
+                .or_default()
+                .add(bytes);
+        }
+    }
+
+    fn distribute(&mut self, frame: u64, budget: &mut Bytes, out: &mut HashMap<AppKey, Bytes>) {
+        for entry in &mut self.entries {
+            for (app, pending) in &mut entry.pending {
+                let take = Bytes {
+                    rx: budget.rx.min(pending.rx),
+                    tx: budget.tx.min(pending.tx),
+                };
+                budget.rx -= take.rx;
+                budget.tx -= take.tx;
+                pending.rx -= take.rx;
+                pending.tx -= take.tx;
+                if !take.is_zero() {
+                    out.entry(app.clone()).or_default().add(take);
+                }
+            }
+            entry.pending.retain(|_, bytes| !bytes.is_zero());
+        }
+        if !budget.is_zero() {
+            self.current(frame).credited.add(*budget);
+        }
+    }
 }
 
 impl Default for FlowAccounting {
@@ -360,6 +429,13 @@ impl FlowAccounting {
         if self.frame == 1 {
             return Vec::new();
         }
+
+        // Expire old amounts before matching this frame, even when the proxy
+        // has never gone idle. Retain only the bounded recent matching window.
+        self.ledgers.retain(|_, ledger| {
+            ledger.expire(self.frame, self.ledger_keep_frames);
+            !ledger.entries.is_empty()
+        });
 
         // TCP/UDP 可独立绑定同一个端口；双栈 TCP 监听仍可接受 IPv4 连接。
         let listeners: HashSet<(&str, u32, u16)> = rows
@@ -479,50 +555,24 @@ impl FlowAccounting {
         // 外网先于回环到达时已经记到代理；后到的副本抵消 credit，不再新增总量。
         // 无法仅凭异步采样可靠地撤回历史归属，这部分保留在代理名下。
         claims.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (root, app, mut d) in claims {
-            let ledger = self.ledgers.entry(root).or_default();
-            ledger.seen = self.frame;
-            let old_rx = d.rx.min(ledger.credited.rx);
-            let old_tx = d.tx.min(ledger.credited.tx);
-            ledger.credited.rx -= old_rx;
-            ledger.credited.tx -= old_tx;
-            d.rx -= old_rx;
-            d.tx -= old_tx;
-            if !d.is_zero() {
-                ledger.pending.entry(app).or_default().add(d);
-            }
+        for (root, app, d) in claims {
+            self.ledgers
+                .entry(root)
+                .or_default()
+                .claim(self.frame, app, d);
         }
         for (pid, a) in &acc {
             let mut budget = a.ext;
             if relays.contains(pid) || self.ledgers.contains_key(pid) {
-                let ledger = self.ledgers.entry(*pid).or_default();
-                ledger.seen = self.frame;
-                for (app, pending) in &mut ledger.pending {
-                    let take = Bytes {
-                        rx: budget.rx.min(pending.rx),
-                        tx: budget.tx.min(pending.tx),
-                    };
-                    budget.rx -= take.rx;
-                    budget.tx -= take.tx;
-                    pending.rx -= take.rx;
-                    pending.tx -= take.tx;
-                    if !take.is_zero() {
-                        out.entry(app.clone()).or_default().add(take);
-                    }
-                }
-                ledger.pending.retain(|_, d| !d.is_zero());
-                ledger.credited.add(budget);
+                self.ledgers
+                    .entry(*pid)
+                    .or_default()
+                    .distribute(self.frame, &mut budget, &mut out);
             }
             if !budget.is_zero() {
                 out.entry(app_of(*pid)).or_default().add(budget);
             }
         }
-
-        // 清理不再活跃的代理账本。
-        let keep = self.ledger_keep_frames;
-        let frame = self.frame;
-        self.ledgers
-            .retain(|_, ledger| frame.saturating_sub(ledger.seen) <= keep);
 
         out.into_iter().collect()
     }
@@ -1226,63 +1276,64 @@ mod accounting_tests {
         assert_eq!(of(&out, "Chrome#100").rx, 9_000_000);
     }
 
+    fn proxy_frame(ext: u64, forwarded: u64, upload: bool) -> Vec<FlowRow> {
+        let mut rows = vec![
+            listen(9, "proxy", 7890),
+            row(
+                100,
+                "browser",
+                "lo0",
+                "Established",
+                "127.0.0.1",
+                52344,
+                "127.0.0.1",
+                7890,
+                forwarded,
+                0,
+            ),
+            row(
+                9,
+                "proxy",
+                "lo0",
+                "Established",
+                "127.0.0.1",
+                7890,
+                "127.0.0.1",
+                52344,
+                0,
+                forwarded,
+            ),
+            row(
+                9,
+                "proxy",
+                "en0",
+                "Established",
+                "192.168.1.1",
+                40000,
+                "1.1.1.1",
+                443,
+                ext,
+                0,
+            ),
+        ];
+        if upload {
+            for r in &mut rows {
+                std::mem::swap(&mut r.rx, &mut r.tx);
+            }
+        }
+        rows
+    }
+
     #[test]
     fn delayed_proxy_forwarding_conserves_external_total() {
-        let frame = |ext, forwarded, upload| {
-            let mut rows = vec![
-                listen(9, "proxy", 7890),
-                row(
-                    100,
-                    "browser",
-                    "lo0",
-                    "Established",
-                    "127.0.0.1",
-                    52344,
-                    "127.0.0.1",
-                    7890,
-                    forwarded,
-                    0,
-                ),
-                row(
-                    9,
-                    "proxy",
-                    "lo0",
-                    "Established",
-                    "127.0.0.1",
-                    7890,
-                    "127.0.0.1",
-                    52344,
-                    0,
-                    forwarded,
-                ),
-                row(
-                    9,
-                    "proxy",
-                    "en0",
-                    "Established",
-                    "192.168.1.1",
-                    40000,
-                    "1.1.1.1",
-                    443,
-                    ext,
-                    0,
-                ),
-            ];
-            if upload {
-                for r in &mut rows {
-                    std::mem::swap(&mut r.rx, &mut r.tx);
-                }
-            }
-            rows
-        };
         for upload in [false, true] {
             // 两种方向、两种到达顺序，客户端副本都不能增加外网总量。
             for intervals in [[(10_000, 0), (1000, 10_000)], [(0, 10_000), (11_000, 0)]] {
                 let mut acc = FlowAccounting::new();
-                acc.update(&frame(0, 0, upload), resolve);
+                acc.update(&proxy_frame(0, 0, upload), resolve);
                 let mut total = Bytes::default();
                 for (ext, forwarded) in intervals {
-                    for (_, d) in acc.update(&frame(ext, forwarded, upload), resolve) {
+                    for (_, d) in acc.update(&proxy_frame(ext, forwarded, upload), resolve) {
                         total.add(d);
                     }
                 }
@@ -1294,6 +1345,76 @@ mod accounting_tests {
                         Bytes { rx: 11_000, tx: 0 }
                     }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn active_proxies_cannot_extend_old_credit_or_unmatched_claims() {
+        for upload in [false, true] {
+            for old_claim in [false, true] {
+                let mut acc = FlowAccounting::new();
+                acc.update(&proxy_frame(0, 0, upload), resolve);
+                let (ext, forwarded) = if old_claim {
+                    (0, 1_000_000)
+                } else {
+                    (1_000_000, 0)
+                };
+                acc.update(&proxy_frame(ext, forwarded, upload), resolve);
+                // Keep the proxy busy in the other direction for much longer
+                // than the matching window, without consuming the old amount.
+                for _ in 0..1000 {
+                    acc.update(&proxy_frame(1, 0, !upload), resolve);
+                }
+                let mut fresh = proxy_frame(500, 500, upload);
+                fresh
+                    .iter_mut()
+                    .filter(|row| row.pid == 100)
+                    .for_each(|row| {
+                        row.proc_name = "new-browser".into();
+                    });
+                let out = acc.update(&fresh, resolve);
+                let expected = if upload {
+                    Bytes { rx: 0, tx: 500 }
+                } else {
+                    Bytes { rx: 500, tx: 0 }
+                };
+                assert_eq!(
+                    of(&out, "new-browser#100"),
+                    expected,
+                    "upload={upload}, old_claim={old_claim}"
+                );
+                assert_eq!(
+                    out.len(),
+                    1,
+                    "old clients and the proxy must not take these bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_proxy_matching_keeps_recent_entries_at_the_expiry_boundary() {
+        for pending in [false, true] {
+            for age in [8, 9] {
+                let mut acc = FlowAccounting::new();
+                acc.update(&proxy_frame(0, 0, false), resolve);
+                let (ext, forwarded) = if pending { (0, 500) } else { (500, 0) };
+                acc.update(&proxy_frame(ext, forwarded, false), resolve);
+                for _ in 1..age {
+                    acc.update(&proxy_frame(1, 0, true), resolve);
+                }
+                let out = acc.update(
+                    &proxy_frame(500, if pending { 0 } else { 500 }, false),
+                    resolve,
+                );
+                let client = if pending == (age == 8) { 500 } else { 0 };
+                assert_eq!(
+                    of(&out, "browser#100").rx,
+                    client,
+                    "pending={pending}, age={age}"
+                );
+                assert_eq!(out.iter().map(|(_, bytes)| bytes.rx).sum::<u64>(), 500);
             }
         }
     }

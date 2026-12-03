@@ -231,10 +231,11 @@ pub struct Snapshot {
 
 pub mod connections;
 mod history;
+mod storage;
 mod usage;
 pub use usage::{UsageHistory, UsageRange, USAGE_MINUTE_SECS};
 
-/// App 持有线程所有权。正常退出时通知停止、提交最后一批，再回收采集器。
+/// App 持有线程所有权。正常退出时先回收采集器，再等待历史线程处理最后一批。
 pub struct Engine {
     latest: Arc<Mutex<Option<Snapshot>>>,
     usage: usage::Requests,
@@ -277,7 +278,7 @@ impl Drop for Engine {
 
 /// 按采样发生的分钟合并；写失败时保留原时间，成功提交后才移除。
 #[derive(Default)]
-struct Pending(BTreeMap<i64, BTreeMap<AppKey, (u64, u64)>>);
+struct Pending(BTreeMap<i64, BTreeMap<AppKey, (u64, u64)>>, usize, usize);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Recovery {
@@ -291,22 +292,23 @@ struct RecoveryMinute {
     apps: Vec<(String, u64, u64)>,
 }
 
-fn recovery_dir() -> std::path::PathBuf {
-    db_path().with_extension("pending")
-}
-
 impl Pending {
-    fn save_recovery(&self) -> Result<(), String> {
+    fn save_recovery_to(&self, dir: &std::path::Path) -> Result<(), String> {
+        use std::sync::atomic::AtomicU64;
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         if self.0.is_empty() {
             return Ok(());
         }
-        let dir = recovery_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let id = format!("{stamp}-{}", std::process::id());
+        let id = format!(
+            "{stamp}-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        );
         let recovery = Recovery {
             id: id.clone(),
             minutes: self
@@ -321,37 +323,49 @@ impl Pending {
                 })
                 .collect(),
         };
-        let path = dir.join(format!("{id}.tmp"));
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
+        // An unsuccessful write must leave no partial .json and must not consume
+        // the in-memory batch. Only committed files participate in recovery.
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut file, &recovery).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file);
-        std::fs::rename(&path, path.with_extension("json")).map_err(|e| e.to_string())
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist_noclobber(dir.join(format!("{id}.json")))
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
-fn recover_pending(store: &mut Store) -> Result<(), String> {
-    let dir = recovery_dir();
-    recover_pending_from(store, &dir)
+#[cfg(test)]
+fn recover_pending_from(store: &mut Store, dir: &std::path::Path) -> Result<(), String> {
+    recover_pending_until(store, dir, || false)
 }
 
-fn recover_pending_from(store: &mut Store, dir: &std::path::Path) -> Result<(), String> {
+fn recover_pending_until(
+    store: &mut Store,
+    dir: &std::path::Path,
+    stopped: impl Fn() -> bool,
+) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
     let mut errors = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        if stopped() {
+            return Err("恢复暂停，未完成的日志保留在磁盘".into());
+        }
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
         if let Err(error) = recover_file(store, &path) {
             // 一份损坏日志不能阻止其他日志恢复。保留原文件供排查。
-            errors.push(format!("{}：{error}", path.display()));
+            if errors.len() < 8 {
+                errors.push(format!("{}：{}", path.display(), error.message));
+            }
+            // SQLite failures affect the remaining journals too. Retry on the
+            // next cycle instead of paying one busy timeout for every file.
+            if error.database {
+                break;
+            }
         }
     }
     if errors.is_empty() {
@@ -361,9 +375,29 @@ fn recover_pending_from(store: &mut Store, dir: &std::path::Path) -> Result<(), 
     }
 }
 
-fn recover_file(store: &mut Store, path: &std::path::Path) -> Result<(), String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let recovery: Recovery = serde_json::from_reader(file).map_err(|e| e.to_string())?;
+struct RecoveryError {
+    message: String,
+    database: bool,
+}
+
+impl RecoveryError {
+    fn file(error: impl std::fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            database: false,
+        }
+    }
+    fn database(error: impl std::fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            database: true,
+        }
+    }
+}
+
+fn recover_file(store: &mut Store, path: &std::path::Path) -> Result<(), RecoveryError> {
+    let file = std::fs::File::open(path).map_err(RecoveryError::file)?;
+    let recovery: Recovery = serde_json::from_reader(file).map_err(RecoveryError::file)?;
     // 先验证整份日志，异常时间戳不能让采样线程 panic 或写入负数分钟。
     for minute in &recovery.minutes {
         if minute.minute > i64::MAX as u64
@@ -371,7 +405,7 @@ fn recover_file(store: &mut Store, path: &std::path::Path) -> Result<(), String>
                 .checked_add(Duration::from_secs(minute.minute))
                 .is_none()
         {
-            return Err("恢复日志包含无效时间戳".into());
+            return Err(RecoveryError::file("恢复日志包含无效时间戳"));
         }
     }
     for RecoveryMinute { minute, apps } in recovery.minutes {
@@ -385,25 +419,52 @@ fn recover_file(store: &mut Store, path: &std::path::Path) -> Result<(), String>
                 &deltas,
                 &format!("{}:{minute}", recovery.id),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(RecoveryError::database)?;
     }
-    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    std::fs::remove_file(path).map_err(RecoveryError::file)?;
     Ok(())
 }
 
 impl Pending {
+    #[cfg(test)]
     fn add(&mut self, at: SystemTime, deltas: &[(AppKey, u64, u64)]) {
-        let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        assert_eq!(self.add_bounded(at, deltas), (0, 0));
+    }
+
+    /// Bound both record count and app-key storage. Existing records can keep
+    /// accumulating while a full queue waits for the storage worker to recover.
+    fn add_bounded(&mut self, at: SystemTime, deltas: &[(AppKey, u64, u64)]) -> (u64, u64) {
+        let minute = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 / 60 * 60;
+        let mut lost = (0u64, 0u64);
         for (app, rx, tx) in deltas {
+            if *rx == 0 && *tx == 0 {
+                continue;
+            }
+            let exists = self
+                .0
+                .get(&minute)
+                .is_some_and(|apps| apps.contains_key(app));
+            if !exists {
+                if self.1 >= storage::MAX_BATCH_RECORDS
+                    || self.2.saturating_add(app.as_str().len()) > storage::MAX_BATCH_KEY_BYTES
+                {
+                    lost.0 = lost.0.saturating_add(*rx);
+                    lost.1 = lost.1.saturating_add(*tx);
+                    continue;
+                }
+                self.1 += 1;
+                self.2 += app.as_str().len();
+            }
             let entry = self
                 .0
-                .entry(secs / 60 * 60)
+                .entry(minute)
                 .or_default()
                 .entry(app.clone())
                 .or_default();
             entry.0 = entry.0.saturating_add(*rx);
             entry.1 = entry.1.saturating_add(*tx);
         }
+        lost
     }
 
     fn flush(&mut self, store: &mut Store) -> Result<(), tm_store::StoreError> {
@@ -413,13 +474,30 @@ impl Pending {
                 .map(|(k, (rx, tx))| (k.clone(), *rx, *tx))
                 .collect();
             store.add_deltas(UNIX_EPOCH + Duration::from_secs(minute as u64), &deltas)?;
-            self.0.remove(&minute);
+            if let Some(apps) = self.0.remove(&minute) {
+                self.1 -= apps.len();
+                self.2 -= apps.keys().map(|app| app.as_str().len()).sum::<usize>();
+            }
         }
         Ok(())
     }
 }
 
 pub fn spawn<F>(on_change: F, retention_days: Arc<AtomicI64>) -> Engine
+where
+    F: Fn() + Send + 'static,
+{
+    let mock = std::env::var_os("TM_FORCE_MOCK").is_some();
+    spawn_with(on_change, mock, move |usage| {
+        storage::Client::spawn(mock, db_path(), retention_days, usage)
+    })
+}
+
+fn spawn_with<F>(
+    on_change: F,
+    mock: bool,
+    storage: impl FnOnce(usage::Requests) -> storage::Client + Send + 'static,
+) -> Engine
 where
     F: Fn() + Send + 'static,
 {
@@ -434,15 +512,11 @@ where
     let worker = thread::Builder::new()
         .name("sampler".into())
         .spawn(move || {
-            let mock = std::env::var_os("TM_FORCE_MOCK").is_some();
             let mut sampler: Option<Box<dyn Sampler>> = None;
             let mut calc = RateCalculator::new();
             let mut continuity = CounterContinuity::default();
             let mut tracker = WindowTracker::new(MAX_SLOTS);
-            let mut pending = Pending::default();
-            let mut store = None;
-            let mut history = history::Maintenance::default();
-            let mut last_flush = Instant::now() - FLUSH_EVERY;
+            let mut storage = storage(usage_worker);
             let mut last_sweep = Instant::now();
             let mut health = SamplerHealth::new(Instant::now());
             let mut retry_at = Instant::now();
@@ -491,7 +565,7 @@ where
                             rates = Some(calc.update(times.source, &samples));
                             let deltas = calc.take_deltas();
                             tracker.push_at(window_at, &deltas);
-                            pending.add(times.wall, &deltas);
+                            storage.record(times.wall, &deltas);
                         }
                         Err(SamplerError::Timeout) => {
                             let restart = health.timed_out(Instant::now());
@@ -533,26 +607,8 @@ where
                         .map_err(|e| e.to_string())
                 });
 
-                let flush_due = last_flush.elapsed() >= FLUSH_EVERY;
-                if flush_due {
-                    if store.is_none() {
-                        match open_store(mock) {
-                            Ok(s) => {
-                                store = Some(s);
-                                history.opened(Ok(()));
-                            }
-                            Err(e) => history.opened(Err(e.to_string())),
-                        }
-                    }
-                    if let Some(s) = store.as_mut() {
-                        let recovery = if mock { Ok(()) } else { recover_pending(s) };
-                        let wall = unix_now();
-                        let days = retention_days.load(Ordering::Relaxed);
-                        history.run(s, &mut pending, Instant::now(), wall, days, recovery);
-                    }
-                    last_flush = Instant::now();
-                }
-                usage_worker.refresh(store.as_ref(), &history, unix_now(), flush_due);
+                storage.tick();
+                let history = storage.status();
                 // In-memory tracker cleanup is independent of retention changes
                 // and database retries, so those cannot amplify its scan cost.
                 if last_sweep.elapsed() >= Duration::from_secs(3600) {
@@ -585,29 +641,19 @@ where
                     trend: trend.iter().copied().collect(),
                     session_rx,
                     session_tx,
-                    day_totals: history.totals(),
-                    day_error: history.totals_error(),
+                    day_totals: history.totals,
+                    day_error: history.totals_error,
                     error: health.error().map(str::to_owned),
                     mock,
-                    store_error: history.error(),
+                    store_error: history.error,
                 };
                 *output.lock().unwrap() = Some(snapshot);
                 on_change();
             }
-            // 正常退出先落盘，Drop 随后结束 nettop/管道。
-            if store.is_none() {
-                store = open_store(mock).ok();
-            }
-            if let Some(s) = store.as_mut() {
-                if let Err(e) = pending.flush(s) {
-                    log_error(&format!("退出时历史写入失败：{e}"));
-                }
-            }
-            if !mock {
-                if let Err(e) = pending.save_recovery() {
-                    log_error(&format!("保留待恢复历史失败：{e}"));
-                }
-            }
+            // Release the collector before waiting for storage shutdown. The
+            // latter drains accepted batches and persists anything SQLite rejects.
+            drop(sampler);
+            storage.finish();
         })
         .expect("无法启动采样线程");
     Engine {
@@ -648,7 +694,7 @@ pub fn db_path() -> std::path::PathBuf {
         .unwrap_or_else(tm_store::default_path)
 }
 
-fn open_store(mock: bool) -> Result<Store, tm_store::StoreError> {
+fn open_store(mock: bool, path: &std::path::Path) -> Result<Store, tm_store::StoreError> {
     if mock {
         #[cfg(debug_assertions)]
         if crate::ui_capture::enabled()
@@ -658,7 +704,7 @@ fn open_store(mock: bool) -> Result<Store, tm_store::StoreError> {
         }
         Store::open_memory()
     } else {
-        Store::open(&db_path())
+        Store::open_with_busy_timeout(path, Duration::from_millis(100))
     }
 }
 
@@ -1204,10 +1250,10 @@ mod tests {
 
     #[test]
     fn mock_stores_are_isolated() {
-        let mut a = open_store(true).unwrap();
+        let mut a = open_store(true, std::path::Path::new("unused")).unwrap();
         a.add_deltas(SystemTime::now(), &[(AppKey::from("demo"), 100, 0)])
             .unwrap();
-        let b = open_store(true).unwrap();
+        let b = open_store(true, std::path::Path::new("unused")).unwrap();
         assert!(b.totals_between(0, i64::MAX).unwrap().is_empty());
     }
 

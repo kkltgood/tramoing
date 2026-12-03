@@ -199,7 +199,7 @@ impl Requests {
             }
             (state.revision, range, error)
         };
-        // Run SQLite on the engine thread, outside the lock used by UI frames.
+        // Run SQLite on the storage worker, outside the lock used by UI frames.
         let result = match error {
             Some(error) => Some(Err(error)),
             None => load(to, range),
