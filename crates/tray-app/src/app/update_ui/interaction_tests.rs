@@ -1,4 +1,4 @@
-use super::{egui, tests::label_position, theme, Choice, Lang, UpdatePrompt};
+use super::{egui, tests::label_position, theme, Choice, Lang, PromptState, UpdatePrompt};
 
 fn text_center(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
     output
@@ -45,7 +45,7 @@ enum BodyInteraction<'a> {
 fn compact_keyboard_choices(
     prompt: &UpdatePrompt,
     lang: Lang,
-    can_install: bool,
+    state: PromptState<'_>,
     size: egui::Vec2,
     interaction: BodyInteraction<'_>,
 ) -> (Vec<Choice>, egui::FullOutput) {
@@ -66,7 +66,7 @@ fn compact_keyboard_choices(
                     let background = ui.button("Background action");
                     assert!(!background.clicked() && !background.has_focus());
                 });
-                choice = prompt.show(ctx, &theme::palette(true), lang, can_install);
+                choice = prompt.show(ctx, &theme::palette(true), lang, state);
             },
         );
         (choice, output)
@@ -168,7 +168,7 @@ fn keyboard_reaches_the_enabled_choices_in_a_compact_panel_with_long_errors() {
             let (reached, _) = compact_keyboard_choices(
                 prompt,
                 lang,
-                can_install,
+                PromptState::ready(can_install),
                 egui::vec2(360.0, 426.0),
                 BodyInteraction::ExpandDetails,
             );
@@ -209,8 +209,13 @@ fn english_prompts_keep_the_status_and_actions_visible_at_both_panel_widths() {
             (egui::vec2(408.0, 482.0), false),
         ] {
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            let (choices, output) =
-                compact_keyboard_choices(&prompt, lang, true, size, BodyInteraction::None);
+            let (choices, output) = compact_keyboard_choices(
+                &prompt,
+                lang,
+                PromptState::ready(true),
+                size,
+                BodyInteraction::None,
+            );
             assert_eq!(choices.len(), expected.len());
             assert!(expected.iter().all(|choice| choices.contains(choice)));
             let bounds = |label| {
@@ -253,7 +258,7 @@ fn long_version_title_wraps_and_both_actions_work_after_scrolling_the_body() {
         let (choices, initial) = compact_keyboard_choices(
             &prompt,
             lang,
-            true,
+            PromptState::ready(true),
             egui::vec2(360.0, 426.0),
             BodyInteraction::ScrollToNotice {
                 title: &title,
@@ -280,5 +285,56 @@ fn long_version_title_wraps_and_both_actions_work_after_scrolling_the_body() {
             "{}: version appears more than once or is missing",
             lang.code()
         );
+    }
+}
+
+#[test]
+fn checking_blocks_all_ready_choices_and_cached_fallback_keeps_three_actions_visible() {
+    let prompt = UpdatePrompt::restart("2.1.0".to_owned());
+    let error = "The newer installer did not finish downloading.\n".repeat(12);
+    for lang in [Lang::EN, Lang::ZH_CN] {
+        for size in [egui::vec2(280.0, 330.0), egui::vec2(408.0, 482.0)] {
+            for checking in [false, true] {
+                let state = PromptState {
+                    checking,
+                    cached_available: true,
+                    install_error: Some(&error),
+                    ..PromptState::ready(true)
+                };
+                let (choices, output) =
+                    compact_keyboard_choices(&prompt, lang, state, size, BodyInteraction::None);
+                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                if checking {
+                    assert!(choices.is_empty());
+                    let (text, clip) = painted_label(&output, lang.t("update.checking_latest"));
+                    assert!(viewport.contains_rect(text.visual_bounding_rect()));
+                    assert!(clip.contains_rect(text.visual_bounding_rect()));
+                    assert!(text_center(&output, lang.t("sensors.finish_install_first")).is_none());
+                } else {
+                    assert_eq!(choices.len(), 3);
+                    for expected in [Choice::RetryLatest, Choice::Later, Choice::Cached] {
+                        assert!(choices.contains(&expected));
+                    }
+                }
+                let mut actions = Vec::new();
+                for key in [
+                    "update.retry_latest",
+                    "update.next_launch",
+                    "update.install_cached",
+                ] {
+                    let (text, clip) = painted_label(&output, lang.t(key));
+                    let rect = text.visual_bounding_rect();
+                    assert!(
+                        !text.galley.elided
+                            && viewport.contains_rect(rect)
+                            && clip.contains_rect(rect)
+                    );
+                    assert!(actions
+                        .iter()
+                        .all(|other: &egui::Rect| !other.intersects(rect)));
+                    actions.push(rect);
+                }
+            }
+        }
     }
 }

@@ -14,6 +14,7 @@
 mod cache;
 pub(crate) mod download;
 mod install;
+mod supersession;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -139,6 +140,11 @@ struct PendingDownload {
     install_policy: InstallPolicy,
     #[serde(default)]
     download_mode: DownloadMode,
+    /// The previous verified task survives crashes until its replacement is committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback: Option<Box<PendingDownload>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement_error: Option<String>,
 }
 
 impl PendingDownload {
@@ -152,9 +158,10 @@ impl PendingDownload {
 
 /// 后台线程发回界面的事件。
 pub enum Event {
-    /// `None` = 已是最新
-    Checked(Option<Available>),
-    Failed(String),
+    CheckFinished {
+        generation: u64,
+        result: Result<Option<Available>, String>,
+    },
     Progress(f32),
     DownloadRetrying {
         delay: Duration,
@@ -167,6 +174,8 @@ pub enum Event {
     DownloadFailed(String),
     InstallPrepared(Result<(), String>),
 }
+
+type InstallLauncher = Box<dyn FnOnce(&Path, &str) -> Result<(), String> + Send>;
 
 /// 界面侧的状态机。没有任何网络动作，只是把事件攒成一个可画的形状。
 pub struct Updater {
@@ -181,6 +190,9 @@ pub struct Updater {
     pending_download: Option<PendingDownload>,
     check_result: Option<Result<Option<String>, String>>,
     ready_before_check: Option<Phase>,
+    check_generation: u64,
+    active_check: Option<u64>,
+    install_after_check: Option<InstallLauncher>,
     download_error: Option<String>,
     install_action: Option<InstallAction>,
     verifying_cache: bool,
@@ -251,6 +263,9 @@ impl Updater {
             pending_download: None,
             check_result: None,
             ready_before_check: None,
+            check_generation: 0,
+            active_check: None,
+            install_after_check: None,
             download_error: None,
             install_action: None,
             verifying_cache: false,
@@ -316,6 +331,11 @@ impl Updater {
         if let Err(error) = save(pending, &self.root) {
             pending.install_policy = InstallPolicy::Manual;
             self.install_action = None;
+            if pending.fallback.is_some() {
+                // The previous durable transaction still carries the verified backup.
+                // The worker's terminal event will restore it; never delete both tasks.
+                return Err(error);
+            }
             if let Err(cleanup) = std::fs::remove_file(self.root.join("pending.json")) {
                 if cleanup.kind() != std::io::ErrorKind::NotFound {
                     return Err(format!("{error}；也无法清除旧的更新任务：{cleanup}"));
@@ -362,21 +382,16 @@ impl Updater {
         )
     }
 
-    /// 新版本提示和已下载的安装包一直保留到用户处理，不被每日检查覆盖。
+    /// Waiting for installation must not prevent discovery of a newer release.
     pub fn can_auto_check(&self) -> bool {
-        matches!(self.phase, Phase::Idle | Phase::Latest | Phase::Error(_))
+        matches!(
+            self.phase,
+            Phase::Idle | Phase::Latest | Phase::Error(_) | Phase::Ready { .. }
+        ) && self.active_check.is_none()
+            && !matches!(self.install_action, Some(InstallAction::InstallOnLaunch))
     }
 
     pub fn can_check(&self) -> bool {
-        if let Phase::Ready { launch_error, .. } = &self.phase {
-            return self.install_action.is_none()
-                && !self.is_install_deferred()
-                && (launch_error.is_some()
-                    || self
-                        .pending_download
-                        .as_ref()
-                        .is_some_and(|pending| pending.install_policy == InstallPolicy::Manual));
-        }
         self.can_auto_check()
             || matches!(
                 self.phase,
@@ -393,28 +408,40 @@ impl Updater {
         if !self.can_check() {
             return;
         }
+        self.start_check(source, None);
+    }
+
+    fn start_check(&mut self, source: Option<String>, install: Option<InstallLauncher>) {
         self.ready_before_check =
             matches!(self.phase, Phase::Ready { .. }).then(|| self.phase.clone());
+        let timeout = if install.is_some() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(8)
+        };
+        self.install_after_check = install;
+        self.check_generation = self.check_generation.wrapping_add(1);
+        let generation = self.check_generation;
+        self.active_check = Some(generation);
         self.download_error = None;
+        self.set(Phase::Checking);
         let Some(url) = source else {
-            self.check_failed("未配置更新源 / Update source not configured".into());
+            self.finish_check(
+                generation,
+                Err("未配置更新源 / Update source not configured".into()),
+            );
             return;
         };
-        self.set(Phase::Checking);
         let complete = self.terminal_sender();
         if let Err(e) = std::thread::Builder::new()
             .name("update-check".into())
             .spawn(move || {
-                let ev = match fetch_manifest(&url)
-                    .and_then(|m| available_update(m, CURRENT, PLATFORM))
-                {
-                    Ok(available) => Event::Checked(available),
-                    Err(e) => Event::Failed(e),
-                };
-                complete(ev);
+                let result = fetch_manifest_with_timeout(&url, timeout)
+                    .and_then(|m| available_update(m, CURRENT, PLATFORM));
+                complete(Event::CheckFinished { generation, result });
             })
         {
-            self.check_failed(format!("无法启动更新检查：{e}"));
+            self.finish_check(generation, Err(format!("无法启动更新检查：{e}")));
         }
     }
 
@@ -453,8 +480,22 @@ impl Updater {
             platform: PLATFORM.into(),
             install_policy: InstallPolicy::Ask,
             download_mode: DownloadMode::Automatic,
+            fallback: if matches!(self.phase, Phase::Ready { .. }) {
+                self.pending_download.clone().map(Box::new)
+            } else {
+                self.pending_download
+                    .as_ref()
+                    .and_then(|pending| pending.fallback.clone())
+            },
+            replacement_error: None,
         };
         let saved = pending.save(&root);
+        if let Err(error) = &saved {
+            if matches!(self.phase, Phase::Ready { .. }) {
+                self.replacement_failed_before_start(error.clone());
+                return;
+            }
+        }
         let version = avail.version.clone();
         self.pending_download = Some(pending);
         self.install_action = None;
@@ -613,6 +654,10 @@ impl Updater {
     }
 
     fn after_incomplete_cache(&mut self) {
+        if self.restore_fallback("替代安装包尚未完成 / Replacement download is incomplete")
+        {
+            return;
+        }
         let Some(pending) = &self.pending_download else {
             return;
         };
@@ -632,6 +677,9 @@ impl Updater {
     }
 
     fn download_failed(&mut self, version: String, pct: f32, mut error: String) {
+        if self.restore_fallback(&error) {
+            return;
+        }
         if let Err(save_error) = self.update_pending(InstallPolicy::Ask, DownloadMode::Exhausted) {
             error = format!("{error}；{save_error}");
         }
@@ -658,10 +706,19 @@ impl Updater {
 
     fn verified(&mut self, version: String, path: PathBuf) {
         self.download_stop = None;
+        if let Err(error) = self.commit_replacement() {
+            self.download_failed(version, 1.0, error);
+            return;
+        }
+        self.clean_superseded(&version);
+        let replacement_error = self
+            .pending_download
+            .as_ref()
+            .and_then(|pending| pending.replacement_error.clone());
         self.set(Phase::Ready {
             version: version.clone(),
             path,
-            launch_error: None,
+            launch_error: replacement_error.clone(),
         });
         match self
             .pending_download
@@ -675,6 +732,9 @@ impl Updater {
                 }
             }
             Some(InstallPolicy::Ask) => {
+                self.install_action = Some(InstallAction::Prompt { version })
+            }
+            _ if replacement_error.is_some() => {
                 self.install_action = Some(InstallAction::Prompt { version })
             }
             _ => {}
@@ -712,15 +772,7 @@ impl Updater {
 
     /// 只有确认启动成功，界面才能退出。失败时保留已校验的包并允许重试。
     pub fn install(&mut self) -> bool {
-        self.install_with(|path, version| {
-            #[cfg(target_os = "macos")]
-            return tm_macos::installation::start_update(path, version);
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = version;
-                run_installer(path)
-            }
-        })
+        self.request_install_with(manifest_url(), supersession::launch_installer)
     }
 
     fn install_with(
@@ -772,32 +824,8 @@ impl Updater {
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
             match ev {
-                Event::Checked(Some(a)) => {
-                    self.ready_before_check = None;
-                    log_line(&format!(
-                        "发现新版本 {}（当前 {CURRENT}，发布于 {}）",
-                        a.version, a.pub_date
-                    ));
-                    self.check_result = Some(Ok(Some(a.version.clone())));
-                    self.set(Phase::Available(a.clone()));
-                    if a.asset.is_some() {
-                        self.download(&a, true);
-                    } else {
-                        self.forget_pending();
-                    }
-                }
-                Event::Checked(None) => {
-                    self.ready_before_check = None;
-                    log_line("已是最新版本");
-                    self.check_result = Some(Ok(None));
-                    self.forget_pending();
-                    self.set(Phase::Latest);
-                }
-                Event::Failed(e) => {
-                    // 失败必须落盘：release 是 GUI 子系统，没有 stderr，
-                    // 线上「怎么从来不提示」只能靠这个文件查。
-                    log::error!(target: "tramoing::update", "检查更新失败：{e}");
-                    self.check_failed(e);
+                Event::CheckFinished { generation, result } => {
+                    self.finish_check(generation, result);
                 }
                 Event::Progress(pct) => {
                     if let Phase::Pausing { pct: current, .. } = &mut self.phase {
@@ -818,9 +846,15 @@ impl Updater {
                     }
                 }
                 Event::DownloadPaused => {
+                    if self.download_progress().is_none() {
+                        continue;
+                    }
                     self.download_stop = None;
                     let verifying_cache = std::mem::take(&mut self.verifying_cache);
                     let user_paused = matches!(self.phase, Phase::Pausing { .. });
+                    if self.restore_fallback("新版下载已暂停 / New download paused") {
+                        continue;
+                    }
                     if let Some((version, pct)) = self.download_progress() {
                         let error = if let Phase::Pausing { error, .. } = &self.phase {
                             error.clone()
@@ -848,6 +882,11 @@ impl Updater {
                     // the user quits after download but before confirming installation.
                     log_line(&format!("已下载 {}：{}", version, path.display()));
                     self.verifying_cache = false;
+                    if matches!(self.phase, Phase::Pausing { .. })
+                        && self.restore_fallback("新版下载已暂停 / New download paused")
+                    {
+                        continue;
+                    }
                     if let Phase::Pausing {
                         error: Some(error), ..
                     } = &self.phase
@@ -863,8 +902,14 @@ impl Updater {
                     }
                 }
                 Event::DownloadFailed(e) => {
+                    if self.download_progress().is_none() {
+                        continue;
+                    }
                     self.download_stop = None;
                     self.verifying_cache = false;
+                    if self.restore_fallback(&e) {
+                        continue;
+                    }
                     if let Phase::Pausing {
                         version,
                         pct,
@@ -878,8 +923,6 @@ impl Updater {
                         });
                     } else if let Some((version, pct)) = self.download_progress() {
                         self.download_failed(version, pct, e);
-                    } else {
-                        self.set(Phase::Error(e));
                     }
                 }
                 Event::InstallPrepared(result) => {
@@ -991,12 +1034,9 @@ fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     config
 }
 
-fn fetch_manifest(source: &str) -> Result<Manifest, String> {
+fn fetch_manifest_with_timeout(source: &str, timeout: Duration) -> Result<Manifest, String> {
     let url = update_url(source)?;
-    let client: ureq::Agent = agent_config()
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build()
-        .into();
+    let client: ureq::Agent = agent_config().timeout_global(Some(timeout)).build().into();
     let text = client
         .get(url.as_str())
         .call()
@@ -1134,6 +1174,8 @@ mod tests {
             platform: PLATFORM.into(),
             install_policy: InstallPolicy::Ask,
             download_mode: DownloadMode::Automatic,
+            fallback: None,
+            replacement_error: None,
         }
     }
 
@@ -1166,12 +1208,12 @@ mod tests {
             first.take_install_action(),
             Some(InstallAction::Prompt { .. })
         ));
-        assert!(!first.can_check());
+        assert!(first.can_check());
         first.defer_install().unwrap();
         assert!(first.is_install_deferred());
         first.restore_download();
         assert!(first.take_install_action().is_none());
-        assert!(!first.can_check());
+        assert!(first.can_check());
         drop(first);
 
         let mut next = restore();
@@ -1374,7 +1416,15 @@ mod tests {
         no_digest.sha256.clear();
         latest.platforms.insert(PLATFORM.into(), no_digest);
         let newer = available_update(latest, CURRENT, PLATFORM).unwrap();
-        updater.tx.send(Event::Checked(newer)).unwrap();
+        updater.active_check = Some(1);
+        updater.set(Phase::Checking);
+        updater
+            .tx
+            .send(Event::CheckFinished {
+                generation: 1,
+                result: Ok(newer),
+            })
+            .unwrap();
         updater.poll();
         assert!(matches!(&updater.phase, Phase::Available(item) if item.asset.is_none()));
         assert_eq!(
@@ -1387,7 +1437,15 @@ mod tests {
         pending.save(root.path()).unwrap();
         let mut updater = Updater::new();
         updater.restore_download_from(root.path().to_owned());
-        updater.tx.send(Event::Checked(None)).unwrap();
+        updater.active_check = Some(1);
+        updater.set(Phase::Checking);
+        updater
+            .tx
+            .send(Event::CheckFinished {
+                generation: 1,
+                result: Ok(None),
+            })
+            .unwrap();
         updater.poll();
         assert_eq!(updater.phase, Phase::Latest);
         assert_eq!(updater.take_check_result(), Some(Ok(None)));
@@ -1524,7 +1582,7 @@ mod tests {
         for error in ["cancelled authorization", "failed to start installer"] {
             assert!(!updater.install_with(move |_, _| Err(error.into())));
             settle(&mut updater);
-            assert!(!updater.can_auto_check());
+            assert!(updater.can_auto_check());
             updater.tick();
             assert_eq!(
                 updater.phase,
@@ -1631,7 +1689,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_checks_do_not_discard_a_pending_update_or_download() {
+    fn daily_checks_allow_ready_packages_but_do_not_interrupt_active_tasks() {
         let mut updater = Updater::new();
         assert!(updater.can_auto_check());
         for phase in [
@@ -1639,11 +1697,6 @@ mod tests {
             Phase::Downloading {
                 version: "1.0.0".into(),
                 pct: 0.5,
-            },
-            Phase::Ready {
-                version: "1.0.0".into(),
-                path: PathBuf::from("setup.exe"),
-                launch_error: None,
             },
             Phase::Available(Available {
                 version: "1.0.0".into(),
@@ -1656,7 +1709,16 @@ mod tests {
             updater.set(phase);
             assert!(!updater.can_auto_check());
         }
-        for phase in [Phase::Latest, Phase::Error("offline".into()), Phase::Idle] {
+        for phase in [
+            Phase::Latest,
+            Phase::Error("offline".into()),
+            Phase::Idle,
+            Phase::Ready {
+                version: "1.0.0".into(),
+                path: PathBuf::from("setup.exe"),
+                launch_error: None,
+            },
+        ] {
             updater.set(phase);
             assert!(updater.can_auto_check());
         }
@@ -1831,7 +1893,7 @@ mod tests {
         assert_eq!(version, "999.0.0");
         assert_eq!(path.parent().unwrap(), root.path().join("999.0.0"));
         assert_eq!(std::fs::read(&path).unwrap(), b"abc");
-        assert!(!updater.can_auto_check());
+        assert!(updater.can_auto_check());
         assert_eq!(
             updater.take_install_action(),
             Some(InstallAction::Prompt { version })

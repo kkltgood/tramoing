@@ -20,9 +20,39 @@ pub(super) enum UpdatePrompt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Restart,
+    RetryLatest,
+    Cached,
     Later,
     Manual,
     Resume,
+}
+
+#[derive(Clone, Copy)]
+struct PromptState<'a> {
+    can_install: bool,
+    checking: bool,
+    cached_available: bool,
+    install_error: Option<&'a str>,
+}
+
+impl PromptState<'_> {
+    #[cfg(test)]
+    fn ready(can_install: bool) -> Self {
+        Self {
+            can_install,
+            checking: false,
+            cached_available: false,
+            install_error: None,
+        }
+    }
+
+    fn enables(self, action: Choice) -> bool {
+        match action {
+            Choice::Restart | Choice::Cached => self.can_install && !self.checking,
+            Choice::Later | Choice::RetryLatest => !self.checking,
+            Choice::Manual | Choice::Resume => true,
+        }
+    }
 }
 
 impl UpdatePrompt {
@@ -45,7 +75,7 @@ impl UpdatePrompt {
         ctx: &egui::Context,
         palette: &Palette,
         lang: Lang,
-        can_install: bool,
+        state: PromptState<'_>,
     ) -> Option<Choice> {
         let ready = matches!(self, Self::Restart { .. });
         let modal_id = egui::Id::new(("update-prompt", ready));
@@ -81,12 +111,24 @@ impl UpdatePrompt {
                 let content_width = (width - margin.x).max(1.0);
                 ui.set_width(content_width);
                 ui.spacing_mut().item_spacing = egui::vec2(BUTTON_GAP, 0.0);
-                let header = self.status_row(ui, palette, lang);
+                let header = self.status_row(ui, palette, lang, state.checking);
                 let mut choice = header.inner;
                 let buttons = if ready {
                     [
                         (Choice::Later, "update.next_launch", ButtonRole::Secondary),
-                        (Choice::Restart, "update.restart_now", ButtonRole::Primary),
+                        (
+                            if state.cached_available {
+                                Choice::RetryLatest
+                            } else {
+                                Choice::Restart
+                            },
+                            if state.cached_available {
+                                "update.retry_latest"
+                            } else {
+                                "update.restart_now"
+                            },
+                            ButtonRole::Primary,
+                        ),
                     ]
                 } else {
                     [
@@ -105,10 +147,15 @@ impl UpdatePrompt {
                         .min(pair_width - min_widths[1]);
                     [left, pair_width - left]
                 };
+                let cached = ready && state.cached_available;
                 let footer_height = if stack {
                     2.0 * ACTION_HEIGHT + BUTTON_GAP
                 } else {
                     ACTION_HEIGHT
+                } + if cached {
+                    ACTION_HEIGHT + BUTTON_GAP
+                } else {
+                    0.0
                 };
                 let body_height = viewport.height()
                     - 2.0 * edge_gap
@@ -123,7 +170,7 @@ impl UpdatePrompt {
                     .max_height(body_height.max(1.0))
                     .min_scrolled_height(1.0)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| self.message(ui, palette, lang, can_install));
+                    .show(ui, |ui| self.message(ui, palette, lang, state));
                 let (divider, _) = ui.allocate_exact_size(
                     egui::vec2(content_width, FOOTER_GAP),
                     egui::Sense::hover(),
@@ -141,7 +188,7 @@ impl UpdatePrompt {
                         lang.t(key),
                         widths[index],
                         role,
-                        action != Choice::Restart || can_install,
+                        state.enables(action),
                     ) {
                         choice = Some(action);
                     }
@@ -158,6 +205,19 @@ impl UpdatePrompt {
                         button(ui, 1);
                     });
                 }
+                if cached {
+                    ui.add_space(BUTTON_GAP);
+                    if dialog_button(
+                        ui,
+                        palette,
+                        lang.t("update.install_cached"),
+                        content_width,
+                        ButtonRole::Secondary,
+                        state.enables(Choice::Cached),
+                    ) {
+                        choice = Some(Choice::Cached);
+                    }
+                }
                 choice
             })
             .inner
@@ -168,9 +228,12 @@ impl UpdatePrompt {
         ui: &mut egui::Ui,
         palette: &Palette,
         lang: Lang,
+        checking: bool,
     ) -> egui::InnerResponse<Option<Choice>> {
         let ready = matches!(self, Self::Restart { .. });
-        let (signal, label) = if ready {
+        let (signal, label) = if ready && checking {
+            (palette.download, "update.checking_latest")
+        } else if ready {
             (palette.download, "update.verified")
         } else {
             (palette.warn, "update.software_update")
@@ -186,7 +249,14 @@ impl UpdatePrompt {
                 signal,
                 if palette.dark { 0.16 } else { 0.11 },
             );
-            status_icon(ui, ink, tint, ready);
+            if ready && checking {
+                ui.add_sized(
+                    Vec2::splat(28.0),
+                    egui::Spinner::new().size(20.0).color(ink),
+                );
+            } else {
+                status_icon(ui, ink, tint, ready);
+            }
             ui.label(
                 RichText::new(lang.t(label))
                     .font(theme::display_font(12.0))
@@ -210,11 +280,15 @@ impl UpdatePrompt {
         })
     }
 
-    fn message(&self, ui: &mut egui::Ui, palette: &Palette, lang: Lang, can_install: bool) {
+    fn message(&self, ui: &mut egui::Ui, palette: &Palette, lang: Lang, state: PromptState<'_>) {
         let (title, body) = match self {
             Self::Restart { version, .. } => (
                 lang.format("update.prompt_title", &[("version", version)]),
-                "update.prompt_body",
+                if state.cached_available {
+                    "update.cached_fallback_body"
+                } else {
+                    "update.prompt_body"
+                },
             ),
             Self::Download { .. } => (
                 lang.t("update.retry_status").to_owned(),
@@ -245,15 +319,16 @@ impl UpdatePrompt {
             .wrap(),
         );
         let notice = match self {
+            Self::Restart { .. } if state.checking => None,
             Self::Restart {
                 defer_error: Some(error),
                 ..
             } => Some(lang.format("update.defer_error", &[("error", error)])),
-            Self::Restart { .. } if !can_install => {
+            Self::Restart { .. } if !state.can_install => {
                 Some(lang.t("sensors.finish_install_first").to_owned())
             }
+            Self::Restart { .. } => state.install_error.map(str::to_owned),
             Self::Download { browser_error, .. } => browser_error.clone(),
-            _ => None,
         };
         if let Some(notice) = notice {
             ui.add_space(8.0);
@@ -514,9 +589,18 @@ impl App {
     }
 
     fn start_verified_install(&mut self, ctx: &egui::Context) {
-        if self.can_install_update() && self.update.install() {
+        if !self.can_install_update() || !matches!(self.update.phase, Phase::Ready { .. }) {
+            return;
+        }
+        self.settings.last_check = super::unix_now();
+        self.settings.last_check_result = UpdateCheckResult::Pending;
+        self.save_settings();
+        if self.update.install() {
             crate::update::log_line("升级程序已启动，正在保存历史并退出");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.update.is_checking() {
+            ctx.request_repaint();
         }
     }
 
@@ -529,15 +613,34 @@ impl App {
         let Some(prompt) = &self.update_prompt else {
             return;
         };
-        if matches!(prompt, UpdatePrompt::Restart { version: expected, .. } if !matches!(&self.update.phase, Phase::Ready { version, .. } if version == expected))
+        if matches!(prompt, UpdatePrompt::Restart { version: expected, .. } if self.update.ready_prompt_version() != Some(expected.as_str()))
         {
             self.update_prompt = None;
             return;
         }
-        match prompt.show(ctx, palette, lang, self.can_install_update()) {
+        let state = PromptState {
+            can_install: self.can_install_update(),
+            checking: self.update.is_checking(),
+            cached_available: self.update.can_install_cached(),
+            install_error: match &self.update.phase {
+                Phase::Ready { launch_error, .. } => launch_error.as_deref(),
+                _ => None,
+            },
+        };
+        match prompt.show(ctx, palette, lang, state) {
             Some(Choice::Restart) => {
-                self.update_prompt = None;
                 self.start_verified_install(ctx);
+            }
+            Some(Choice::RetryLatest) => {
+                // Retrying discovery grants no consent to install the retained package.
+                self.check_update();
+                ctx.request_repaint();
+            }
+            Some(Choice::Cached) => {
+                if self.can_install_update() && self.update.install_cached() {
+                    crate::update::log_line("升级程序已启动，正在保存历史并退出");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
             Some(Choice::Later) => {
                 if let Some(UpdatePrompt::Restart { defer_error, .. }) = &mut self.update_prompt {
@@ -629,13 +732,86 @@ mod tests {
             error: "offline".into(),
             browser_error: None,
         };
-        for (prompt, label, can_install, expected) in [
-            (&restart, "update.restart_now", true, Some(Choice::Restart)),
-            (&restart, "update.next_launch", true, Some(Choice::Later)),
-            (&restart, "update.restart_now", false, None),
-            (&failure, "update.manual", false, Some(Choice::Manual)),
-            (&failure, "update.resume", true, Some(Choice::Resume)),
-            (&failure, "update.later", false, Some(Choice::Later)),
+        let fallback = PromptState {
+            cached_available: true,
+            ..PromptState::ready(true)
+        };
+        for (prompt, label, state, expected) in [
+            (
+                &restart,
+                "update.restart_now",
+                PromptState::ready(true),
+                Some(Choice::Restart),
+            ),
+            (
+                &restart,
+                "update.next_launch",
+                PromptState::ready(true),
+                Some(Choice::Later),
+            ),
+            (
+                &restart,
+                "update.restart_now",
+                PromptState::ready(false),
+                None,
+            ),
+            (
+                &failure,
+                "update.manual",
+                PromptState::ready(false),
+                Some(Choice::Manual),
+            ),
+            (
+                &failure,
+                "update.resume",
+                PromptState::ready(true),
+                Some(Choice::Resume),
+            ),
+            (
+                &failure,
+                "update.later",
+                PromptState::ready(false),
+                Some(Choice::Later),
+            ),
+            (
+                &restart,
+                "update.retry_latest",
+                fallback,
+                Some(Choice::RetryLatest),
+            ),
+            (
+                &restart,
+                "update.install_cached",
+                fallback,
+                Some(Choice::Cached),
+            ),
+            (
+                &restart,
+                "update.retry_latest",
+                PromptState {
+                    can_install: false,
+                    ..fallback
+                },
+                Some(Choice::RetryLatest),
+            ),
+            (
+                &restart,
+                "update.install_cached",
+                PromptState {
+                    can_install: false,
+                    ..fallback
+                },
+                None,
+            ),
+            (
+                &restart,
+                "update.retry_latest",
+                PromptState {
+                    checking: true,
+                    ..fallback
+                },
+                None,
+            ),
         ] {
             let ctx = egui::Context::default();
             theme::install_cjk(&ctx);
@@ -680,7 +856,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        choice = prompt.show(ctx, &palette, Lang::EN, can_install);
+                        choice = prompt.show(ctx, &palette, Lang::EN, state);
                     },
                 );
                 button = output

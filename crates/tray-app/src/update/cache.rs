@@ -7,6 +7,17 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn remove_obsolete(root: &Path, current: &str) -> io::Result<()> {
     let current = semver::Version::parse(current).map_err(io::Error::other)?;
+    remove_versions(root, |version| !version.cmp_precedence(&current).is_gt())
+}
+
+/// Once a replacement is verified and selected, discard only older packages.
+/// Equal-precedence builds and any newer pending version remain untouched.
+pub(super) fn remove_superseded(root: &Path, ready_version: &str) -> io::Result<()> {
+    let ready = semver::Version::parse(ready_version).map_err(io::Error::other)?;
+    remove_versions(root, |version| version.cmp_precedence(&ready).is_lt())
+}
+
+fn remove_versions(root: &Path, eligible: impl Fn(&semver::Version) -> bool) -> io::Result<()> {
     let root = match Directory::open(root) {
         Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -17,9 +28,9 @@ pub(super) fn remove_obsolete(root: &Path, current: &str) -> io::Result<()> {
         let Ok(version) = semver::Version::parse(text) else {
             continue;
         };
-        // Only names we generate are eligible. Future/pending versions are never
-        // touched, regardless of what another process writes to pending.json.
-        if version.to_string() != text || version.cmp_precedence(&current).is_gt() {
+        // Only names we generate and versions selected by the caller are eligible;
+        // pending.json cannot redirect cleanup to arbitrary files or directories.
+        if version.to_string() != text || !eligible(&version) {
             continue;
         }
         let Ok(directory) = root.child(&name) else {
@@ -254,6 +265,76 @@ mod tests {
         assert!(!version.exists());
     }
 
+    #[test]
+    fn superseded_cleanup_keeps_ready_equal_precedence_and_newer_versions() {
+        let root = tempfile::tempdir().unwrap();
+        for version in [
+            "0.2.2",
+            "0.2.3-rc.1",
+            "0.2.3",
+            "0.2.3+other",
+            "0.2.3+ready",
+            "0.2.4",
+            "0.2.1",
+            "v0.2.0",
+            "notes",
+        ] {
+            std::fs::create_dir(root.path().join(version)).unwrap();
+            std::fs::write(root.path().join(version).join("Tramoing.dmg"), b"cache").unwrap();
+        }
+        std::fs::write(root.path().join("0.2.1/user-file.txt"), b"keep").unwrap();
+        std::fs::write(root.path().join("pending.json"), b"keep pending").unwrap();
+        remove_superseded(root.path(), "0.2.3+ready").unwrap();
+        for version in ["0.2.2", "0.2.3-rc.1"] {
+            assert!(!root.path().join(version).exists());
+        }
+        for version in [
+            "0.2.3",
+            "0.2.3+other",
+            "0.2.3+ready",
+            "0.2.4",
+            "0.2.1",
+            "v0.2.0",
+            "notes",
+        ] {
+            assert_eq!(
+                std::fs::read(root.path().join(version).join("Tramoing.dmg")).unwrap(),
+                b"cache"
+            );
+        }
+        assert_eq!(
+            std::fs::read(root.path().join("0.2.1/user-file.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("pending.json")).unwrap(),
+            b"keep pending"
+        );
+    }
+
+    #[test]
+    fn superseded_cleanup_retries_a_whole_version_after_its_lock_is_released() {
+        let root = tempfile::tempdir().unwrap();
+        let version = root.path().join("0.2.3");
+        std::fs::create_dir(&version).unwrap();
+        let path = version.join(format!("macos-aarch64-{}.part", "a".repeat(64)));
+        let installer = version.join("Tramoing.dmg");
+        std::fs::write(&path, b"partial").unwrap();
+        std::fs::write(&installer, b"installer").unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        locked.lock().unwrap();
+        remove_superseded(root.path(), "0.2.4").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial");
+        assert_eq!(std::fs::read(&installer).unwrap(), b"installer");
+        drop(locked);
+        remove_superseded(root.path(), "0.2.4").unwrap();
+        assert!(!version.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn cleanup_never_follows_root_version_or_payload_symlinks() {
@@ -269,6 +350,7 @@ mod tests {
         )
         .unwrap();
         remove_obsolete(root.path(), "0.2.3").unwrap();
+        remove_superseded(root.path(), "0.2.3").unwrap();
         assert!(root
             .path()
             .join("0.1.0")
@@ -285,6 +367,7 @@ mod tests {
             .is_symlink());
         symlink(outside.path(), root.path().join("linked-root")).unwrap();
         assert!(remove_obsolete(&root.path().join("linked-root"), "0.2.3").is_err());
+        assert!(remove_superseded(&root.path().join("linked-root"), "0.2.3").is_err());
         assert_eq!(
             std::fs::read(outside.path().join("Tramoing.dmg")).unwrap(),
             b"outside"
