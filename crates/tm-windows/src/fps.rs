@@ -250,7 +250,10 @@ impl FlushSchedule {
         flush: impl FnOnce() -> u32,
     ) -> Option<u32> {
         let ready = {
-            let counter = sink.counter.lock().unwrap();
+            let counter = sink
+                .counter
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if counter.pid == 0 {
                 return None;
             }
@@ -287,9 +290,15 @@ impl Session {
     fn start(name: Vec<u16>, sink: Arc<Sink>) -> Result<Self, String> {
         // Every retry is a new stream. Never pair a previous session's start
         // event with a stop event from its replacement, even for the same PID.
-        *sink.consumer.lock().unwrap() = ConsumerState::default();
+        *sink
+            .consumer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = ConsumerState::default();
         sink.alive.store(false, Ordering::Release);
-        sink.counter.lock().unwrap().restart(qpc());
+        sink.counter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .restart(qpc());
         sink.reset_diagnostics();
         let mut properties = Properties::new();
         let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
@@ -336,7 +345,7 @@ impl Session {
                         let _ = ready.send(false);
                         return;
                     }
-                    if !sink.consumer.lock().unwrap().publish(trace.Value) {
+                    if !sink.consumer.lock().unwrap_or_else(|error| error.into_inner()).publish(trace.Value) {
                         unsafe {
                             CloseTrace(trace);
                         }
@@ -361,7 +370,11 @@ impl Session {
 }
 
 fn close_consumer(sink: &Sink) {
-    let trace = sink.consumer.lock().unwrap().cancel();
+    let trace = sink
+        .consumer
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .cancel();
     if let Some(value) = trace {
         unsafe {
             CloseTrace(PROCESSTRACE_HANDLE { Value: value });
@@ -421,9 +434,10 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
         return;
     };
     sink.events.fetch_add(1, Ordering::Relaxed);
-    let Ok(mut counter) = sink.counter.lock() else {
-        return;
-    };
+    let mut counter = sink
+        .counter
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let header = &record.EventHeader;
     if counter.pid == 0 || counter.pid != header.ProcessId {
         return;
@@ -509,7 +523,11 @@ impl Supervisor {
     fn tick(&mut self, name: &[u16]) {
         if self.requested.is_none_or(|at| at.elapsed() >= LEASE) {
             self.session.take();
-            self.sink.counter.lock().unwrap().select(0, qpc());
+            self.sink
+                .counter
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .select(0, qpc());
             self.error = None;
             self.retry = Instant::now();
             return;
@@ -549,7 +567,11 @@ impl Supervisor {
 
     fn reading(&mut self, pid: u32) -> Reading {
         self.requested = (pid != 0).then(Instant::now);
-        let mut counter = self.sink.counter.lock().unwrap();
+        let mut counter = self
+            .sink
+            .counter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if counter.pid != pid {
             self.sink.reset_diagnostics();
             self.diagnostic_at = Instant::now();

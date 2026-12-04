@@ -148,18 +148,32 @@ mod win {
             let mut cache = PathCache::new();
             let mut apps = AppAccumulator::default();
             let source_clock = Instant::now();
+            let mut last_health_log = None::<Instant>;
+            let mut reported_rejected = 0;
             loop {
                 let tick = Instant::now();
-                let mut batch = agg.lock().unwrap().drain_with(|_| String::new());
+                let mut batch = agg
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .drain_with(|_| String::new());
                 batch.sampled_at_us = Some(source_clock.elapsed().as_micros() as u64);
                 batch.session_id = session_id;
+                let health = etw::health();
+                batch.health = Some(health);
+                if health.rejected() != reported_rejected
+                    && last_health_log.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+                {
+                    etw::log_health();
+                    last_health_log = Some(Instant::now());
+                    reported_rejected = health.rejected();
+                }
                 let active: Vec<u32> = batch.procs.iter().map(|p| p.pid).collect();
                 // 进程查询在 ETW 锁外，回调不等待系统 API。
                 for entry in &mut batch.procs {
                     entry.name = cache.resolve(entry.pid);
                 }
                 cache.retain_pids(&active);
-                *output.0.lock().unwrap() = apps.update(batch);
+                *output.0.lock().unwrap_or_else(|error| error.into_inner()) = apps.update(batch);
                 output.1.notify_one();
                 std::thread::sleep(Duration::from_secs(1).saturating_sub(tick.elapsed()));
             }
@@ -213,11 +227,11 @@ mod win {
             loop {
                 // 新采样到达即发送，避免两个独立定时器重复发送旧帧。
                 let frame = {
-                    let guard = latest.0.lock().unwrap();
+                    let guard = latest.0.lock().unwrap_or_else(|error| error.into_inner());
                     latest
                         .1
                         .wait_while(guard, |frame| last_sent == Some(frame.seq))
-                        .unwrap()
+                        .unwrap_or_else(|error| error.into_inner())
                         .clone()
                 };
                 if !collecting.load(Ordering::Acquire) {

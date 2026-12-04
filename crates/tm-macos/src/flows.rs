@@ -63,6 +63,17 @@ impl FlowRow {
         self.iface.starts_with("utun")
     }
 
+    fn has_unicast_remote(&self) -> bool {
+        !self.remote_ip.is_empty()
+            && self.remote_port != 0
+            && self
+                .remote_ip
+                .split('%')
+                .next()
+                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                .is_none_or(|ip| !ip.is_multicast() && !ip.is_unspecified())
+    }
+
     fn is_loopback(&self) -> bool {
         self.iface == "lo0" || (is_loopback_ip(&self.local_ip) && is_loopback_ip(&self.remote_ip))
     }
@@ -136,7 +147,13 @@ impl FlowParser {
                 self.cur_pid = Some(pid);
                 self.cur_name = name;
             }
-            Row::Junk => self.unparsed += 1,
+            Row::InvalidFlow => self.unparsed += 1,
+            Row::Junk => {
+                self.unparsed += 1;
+                // An unreadable process row must not lend the previous PID to
+                // its following connections.
+                self.cur_pid = None;
+            }
         }
         None
     }
@@ -154,6 +171,7 @@ fn is_header(line: &str) -> bool {
 enum Row {
     Flow(FlowRow),
     Process { pid: u32, name: String },
+    InvalidFlow,
     Junk,
 }
 
@@ -176,6 +194,9 @@ fn parse_row(line: &str) -> Row {
         };
         let (local_ip, local_port) = parse_endpoint(left);
         let (remote_ip, remote_port) = parse_endpoint(right);
+        let (Some(rx), Some(tx)) = (num(f[4]), num(f[5])) else {
+            return Row::InvalidFlow;
+        };
         return Row::Flow(FlowRow {
             pid: 0,
             proc_name: String::new(),
@@ -186,8 +207,8 @@ fn parse_row(line: &str) -> Row {
             remote_port,
             iface: f[2].trim().to_owned(),
             state: f[3].trim().to_owned(),
-            rx: num(f.get(4).copied()),
-            tx: num(f.get(5).copied()),
+            rx,
+            tx,
         });
     }
 
@@ -208,12 +229,15 @@ fn parse_row(line: &str) -> Row {
     }
 }
 
-fn num(field: Option<&str>) -> u64 {
-    field
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+fn num(field: &str) -> Option<u64> {
+    // nettop leaves counters empty for listeners/idle sockets. Nonempty values
+    // that are not integers indicate an incompatible or damaged source row.
+    let field = field.trim();
+    if field.is_empty() {
+        Some(0)
+    } else {
+        field.parse().ok()
+    }
 }
 
 /// `127.0.0.1:8021` / `::1.8021` / `*:67` / `public1.alidns.com:443` → (ip, port)
@@ -444,13 +468,17 @@ impl FlowAccounting {
             .map(|r| (r.transport(), r.pid, r.local_port))
             .collect();
 
-        // 本机端点 -> pid，用来找回环另一端的属主
-        let mut owner: HashMap<(&str, &str, u16), u32> = HashMap::new();
+        // 本机端点 -> 唯一 pid；多个进程共享端口时不能由 CSV 行序决定归属。
+        let mut owner: HashMap<(&str, &str, u16), Option<u32>> = HashMap::new();
         let mut names: HashMap<u32, &str> = HashMap::new();
         for r in rows {
             names.entry(r.pid).or_insert(r.proc_name.as_str());
             if r.local_port != 0 {
-                owner.insert((r.transport(), r.local_ip.as_str(), r.local_port), r.pid);
+                insert_unique_owner(
+                    &mut owner,
+                    (r.transport(), r.local_ip.as_str(), r.local_port),
+                    r.pid,
+                );
             }
         }
 
@@ -478,13 +506,17 @@ impl FlowAccounting {
                     let server = owner
                         .get(&(r.transport(), r.remote_ip.as_str(), r.remote_port))
                         .copied()
+                        .flatten()
                         .filter(|p| listeners.contains(&(r.transport(), *p, r.remote_port)));
                     client_side.push((r.pid, server, d));
                     cli_sum.entry(r.pid).or_default().add(d);
                 }
             } else if r.is_tunnel() && !r.remote_ip.is_empty() && r.remote_port != 0 {
-                // 隧道侧：这是 App 自己的连接，真正发出去的是转发进程
-                acc.entry(r.pid).or_default().tun.add(d);
+                // 多播/未指定目的地不是用户态转发的依据。按地址过滤噪声，
+                // 而不是用字节门槛排除持续低速的有效单播连接。
+                if r.has_unicast_remote() {
+                    acc.entry(r.pid).or_default().tun.add(d);
+                }
             } else {
                 acc.entry(r.pid).or_default().ext.add(d);
             }
@@ -499,11 +531,11 @@ impl FlowAccounting {
         let mut upstream = HashMap::new();
         for r in rows.iter().filter(|r| r.is_loopback() && !r.is_listen()) {
             if !listeners.contains(&(r.transport(), r.pid, r.local_port)) {
-                if let Some(server) =
+                if let Some(Some(server)) =
                     owner.get(&(r.transport(), r.remote_ip.as_str(), r.remote_port))
                 {
                     if listeners.contains(&(r.transport(), *server, r.remote_port)) {
-                        upstream.insert(r.pid, *server);
+                        insert_unique_owner(&mut upstream, r.pid, *server);
                     }
                 }
             }
@@ -514,7 +546,7 @@ impl FlowAccounting {
                 if external.contains(&pid) {
                     return Some(pid);
                 }
-                pid = *upstream.get(&pid)?;
+                pid = (*upstream.get(&pid)?)?;
             }
             None
         };
@@ -578,9 +610,22 @@ impl FlowAccounting {
     }
 }
 
-/// 每帧隧道侧至少这么多字节才尝试识别转发进程，避免 mDNS 这类隧道上的
-/// 多播噪声把判断带偏。
-const MIN_TUNNEL_BYTES: u64 = 4096;
+fn insert_unique_owner<K: std::hash::Hash + Eq>(
+    owners: &mut HashMap<K, Option<u32>>,
+    key: K,
+    pid: u32,
+) {
+    owners
+        .entry(key)
+        .and_modify(|owner| {
+            if *owner != Some(pid) {
+                *owner = None;
+            }
+        })
+        .or_insert(Some(pid));
+}
+
+const SMALL_TUNNEL_SAMPLE_BYTES: u64 = 4096;
 
 /// 从「隧道侧字节」反推谁在转发它。
 ///
@@ -590,11 +635,13 @@ const MIN_TUNNEL_BYTES: u64 = 4096;
 /// 于是挑「没有隧道侧流量、物理流量又最接近隧道总量」的那个进程。
 fn pick_tunnel_owner(acc: &HashMap<u32, PidAcc>, tunnel: Bytes) -> Option<u32> {
     let total = tunnel.rx.saturating_add(tunnel.tx);
-    if total < MIN_TUNNEL_BYTES {
+    if total == 0 {
         return None;
     }
     let t = total as f64;
     let mut best: Option<(u32, f64)> = None;
+    let mut candidates = 0;
+    let mut tied = false;
     for (pid, a) in acc {
         // 转发进程自己不产生隧道侧流量；有隧道侧流量的是被转发的 App
         if !a.tun.is_zero() || a.ext.is_zero() {
@@ -605,12 +652,32 @@ fn pick_tunnel_owner(acc: &HashMap<u32, PidAcc>, tunnel: Bytes) -> Option<u32> {
         if !(0.7..=3.0).contains(&ratio) {
             continue;
         }
+        if total < SMALL_TUNNEL_SAMPLE_BYTES
+            && [(tunnel.rx, a.ext.rx), (tunnel.tx, a.ext.tx)]
+                .into_iter()
+                .any(|(expected, physical)| (physical as f64) < expected as f64 * 0.7)
+        {
+            // Equal combined amounts are not evidence when they travel in
+            // opposite directions. Require each observed tunnel direction to
+            // have compatible physical bytes before retaining any claim.
+            continue;
+        }
+        candidates += 1;
         let score = (ratio - 1.0).abs();
         if best.is_none_or(|(_, s)| score < s) {
             best = Some((*pid, score));
+            tied = false;
+        } else if best.is_some_and(|(_, s)| score == s) {
+            tied = true;
         }
     }
-    best.map(|(pid, _)| pid)
+    // Small samples have less identifying information. Attribute them only
+    // when there is a single compatible forwarder, never an arbitrary PID.
+    if tied || (total < SMALL_TUNNEL_SAMPLE_BYTES && candidates != 1) {
+        None
+    } else {
+        best.map(|(pid, _)| pid)
+    }
 }
 
 #[cfg(test)]
@@ -715,7 +782,13 @@ mod tests {
 
     #[test]
     fn process_names_starting_with_protocol_prefix_keep_their_own_pid() {
-        for name in ["tcpdump", "udp-client", "tcp helper", "tcp4 helper"] {
+        for name in [
+            "tcpdump",
+            "udp-client",
+            "tcp helper",
+            "tcp4 helper",
+            "foo.1.2",
+        ] {
             let rows = parse_frame(&format!(
                 "{HEADER}\nt,previous.1,,,0,0,\nt,{name}.42,,,0,0,\n\
                  t,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,5,6,"
@@ -724,6 +797,34 @@ mod tests {
             assert_eq!(rows[0].pid, 42);
             assert_eq!(rows[0].proc_name, name);
         }
+    }
+
+    #[test]
+    fn invalid_byte_fields_are_counted_without_losing_the_current_owner() {
+        let mut parser = FlowParser::new();
+        parser.feed(HEADER);
+        parser.feed("t,app.42,,,0,0,");
+        for (rx, tx) in [("bad", "20"), ("10", "NaN"), ("-1", "0")] {
+            parser.feed(&format!(
+                "t,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,{rx},{tx},"
+            ));
+        }
+        parser.feed("t,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,10,20,");
+        assert_eq!(parser.unparsed, 3);
+        let rows = parser.flush();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].pid, rows[0].rx, rows[0].tx), (42, 10, 20));
+    }
+
+    #[test]
+    fn unreadable_process_rows_do_not_reuse_the_previous_pid() {
+        let mut parser = FlowParser::new();
+        parser.feed(HEADER);
+        parser.feed("t,app.42,,,0,0,");
+        parser.feed("t,unknown,,,0,0,");
+        parser.feed("t,tcp4 192.0.2.1:50000<->198.51.100.1:443,en0,Established,10,20,");
+        assert_eq!(parser.unparsed, 2);
+        assert!(parser.flush().is_empty());
     }
 
     #[test]
@@ -1350,6 +1451,47 @@ mod accounting_tests {
     }
 
     #[test]
+    fn shared_listener_owners_never_depend_on_row_order() {
+        for reverse in [false, true] {
+            let mut rows = proxy_frame(1000, 500, false);
+            rows.push(listen(10, "other-proxy", 7890));
+            rows.push(row(
+                10,
+                "other-proxy",
+                "lo0",
+                "Established",
+                "127.0.0.1",
+                7890,
+                "127.0.0.1",
+                52345,
+                0,
+                0,
+            ));
+            rows.push(row(
+                10,
+                "other-proxy",
+                "en0",
+                "Established",
+                "192.0.2.1",
+                40001,
+                "198.51.100.1",
+                443,
+                500,
+                0,
+            ));
+            if reverse {
+                rows.reverse();
+            }
+            let mut accounting = FlowAccounting::new();
+            accounting.update(&[], resolve);
+            let out = accounting.update(&rows, resolve);
+            assert_eq!(of(&out, "browser#100"), Bytes::default());
+            assert_eq!(of(&out, "proxy#9").rx, 1000);
+            assert_eq!(of(&out, "other-proxy#10").rx, 500);
+        }
+    }
+
+    #[test]
     fn active_proxies_cannot_extend_old_credit_or_unmatched_claims() {
         for upload in [false, true] {
             for old_claim in [false, true] {
@@ -1616,9 +1758,139 @@ mod tun_tests {
         assert_eq!(of(&out, "Other#7").rx, 500);
     }
 
+    #[test]
+    fn continuous_low_rate_tunnel_traffic_is_attributed_and_conserved() {
+        for upload in [false, true] {
+            let mut accounting = FlowAccounting::new();
+            accounting.update(&[], resolve);
+            for _ in 0..20 {
+                let (rx, tx) = if upload { (0, 200) } else { (200, 0) };
+                let rows = vec![
+                    row(
+                        100,
+                        "Chat",
+                        "utun3",
+                        "192.0.2.1",
+                        52344,
+                        "198.51.100.1",
+                        443,
+                        rx,
+                        tx,
+                    ),
+                    row(
+                        9,
+                        "vpn",
+                        "en0",
+                        "192.0.2.1",
+                        53000,
+                        "198.51.100.2",
+                        443,
+                        rx,
+                        tx,
+                    ),
+                ];
+                let out = accounting.update(&rows, resolve);
+                assert_eq!(of(&out, "Chat#100"), Bytes { rx, tx });
+                assert_eq!(of(&out, "vpn#9"), Bytes::default());
+                let total = out.iter().fold(Bytes::default(), |mut total, (_, bytes)| {
+                    total.add(*bytes);
+                    total
+                });
+                assert_eq!(total, Bytes { rx, tx });
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_low_rate_tunnels_keep_bytes_with_physical_owners() {
+        let mut accounting = FlowAccounting::new();
+        accounting.update(&[], resolve);
+        let out = accounting.update(
+            &[
+                row(
+                    100,
+                    "Chat",
+                    "utun3",
+                    "192.0.2.1",
+                    52344,
+                    "198.51.100.1",
+                    443,
+                    200,
+                    0,
+                ),
+                row(
+                    9,
+                    "vpn",
+                    "en0",
+                    "192.0.2.1",
+                    53000,
+                    "198.51.100.2",
+                    443,
+                    200,
+                    0,
+                ),
+                row(
+                    10,
+                    "other",
+                    "en0",
+                    "192.0.2.1",
+                    53001,
+                    "198.51.100.3",
+                    443,
+                    210,
+                    0,
+                ),
+            ],
+            resolve,
+        );
+        assert_eq!(of(&out, "Chat#100"), Bytes::default());
+        assert_eq!(of(&out, "vpn#9").rx, 200);
+        assert_eq!(of(&out, "other#10").rx, 210);
+    }
+
+    #[test]
+    fn low_rate_tunnels_reject_opposite_direction_candidates_without_retaining_claims() {
+        for upload in [false, true] {
+            let (rx, tx) = if upload { (0, 200) } else { (200, 0) };
+            let flow = |pid, name, iface, rx, tx| {
+                row(
+                    pid,
+                    name,
+                    iface,
+                    "192.0.2.1",
+                    53000 + pid as u16,
+                    "198.51.100.1",
+                    443,
+                    rx,
+                    tx,
+                )
+            };
+            let tunnel = flow(100, "Chat", "utun3", rx, tx);
+            let opposite = flow(10, "other", "en0", tx, rx);
+            let mut accounting = FlowAccounting::new();
+            accounting.update(&[], resolve);
+            let out = accounting.update(&[tunnel.clone(), opposite.clone()], resolve);
+            assert_eq!(of(&out, "Chat#100"), Bytes::default());
+            assert_eq!(of(&out, "other#10"), Bytes { rx: tx, tx: rx });
+            // A false owner must not leave a pending claim which steals this
+            // unrelated process's traffic when its direction changes next frame.
+            let out = accounting.update(&[flow(10, "other", "en0", rx, tx)], resolve);
+            assert_eq!(of(&out, "Chat#100"), Bytes::default());
+            assert_eq!(of(&out, "other#10"), Bytes { rx, tx });
+
+            let mut accounting = FlowAccounting::new();
+            accounting.update(&[], resolve);
+            let out =
+                accounting.update(&[tunnel, opposite, flow(9, "vpn", "en0", rx, tx)], resolve);
+            assert_eq!(of(&out, "Chat#100"), Bytes { rx, tx });
+            assert_eq!(of(&out, "vpn#9"), Bytes::default());
+            assert_eq!(of(&out, "other#10"), Bytes { rx: tx, tx: rx });
+        }
+    }
+
     /// 隧道上只有几十字节的多播噪声时不要乱认属主。
     #[test]
-    fn tun_noise_below_threshold_is_ignored() {
+    fn tun_multicast_noise_is_ignored_regardless_of_volume() {
         let mut acc = FlowAccounting::new();
         let frame = |n: u64| {
             vec![
@@ -1647,7 +1919,10 @@ mod tun_tests {
             ]
         };
         acc.update(&frame(0), resolve);
-        let out = acc.update(&frame(100), resolve);
-        assert!(out.iter().all(|(_, b)| b.rx <= 100), "{out:?}");
+        for amount in [100, 10_000] {
+            let out = acc.update(&frame(amount), resolve);
+            assert_eq!(of(&out, "Safari#100"), Bytes::default());
+            assert_eq!(of(&out, "mihomo#9").rx, amount);
+        }
     }
 }

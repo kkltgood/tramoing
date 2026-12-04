@@ -81,7 +81,7 @@ impl Default for GameOverlaySettings {
 }
 
 impl GameOverlaySettings {
-    fn parse_setting(&mut self, key: &str, value: &str) {
+    fn parse_setting(&mut self, key: &str, value: &str, line: usize) {
         let boolean = match key {
             "enabled" => Some(&mut self.enabled),
             "show_network" => Some(&mut self.show_network),
@@ -93,14 +93,14 @@ impl GameOverlaySettings {
             _ => None,
         };
         if let Some(destination) = boolean {
-            if let Some(value) = parse_bool(value) {
+            if let Some(value) = checked_setting(parse_bool(value), key, line) {
                 *destination = value;
             }
             return;
         }
         match key {
             "x" | "y" => {
-                if let Ok(value) = value.parse::<i32>() {
+                if let Some(value) = checked_setting(value.parse::<i32>().ok(), key, line) {
                     if key == "x" {
                         self.x = value;
                     } else {
@@ -109,12 +109,23 @@ impl GameOverlaySettings {
                 }
             }
             "font_size" => {
-                if let Ok(value @ 12..=32) = value.parse::<u16>() {
+                if let Some(value) = checked_setting(
+                    value.parse::<u16>().ok().filter(|v| (12..=32).contains(v)),
+                    key,
+                    line,
+                ) {
                     self.font_size = value;
                 }
             }
             "x_percent" | "y_percent" => {
-                if let Ok(value @ 0..=10_000) = value.parse::<u16>() {
+                if let Some(value) = checked_setting(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|v| (0..=10000).contains(v)),
+                    key,
+                    line,
+                ) {
                     if key == "x_percent" {
                         self.x_percent = value;
                     } else {
@@ -123,7 +134,11 @@ impl GameOverlaySettings {
                 }
             }
             "opacity" => {
-                if let Ok(value @ 20..=100) = value.parse::<u8>() {
+                if let Some(value) = checked_setting(
+                    value.parse::<u8>().ok().filter(|v| (20..=100).contains(v)),
+                    key,
+                    line,
+                ) {
                     self.opacity = value;
                 }
             }
@@ -133,7 +148,7 @@ impl GameOverlaySettings {
                 } else {
                     Rgb::from_hex(value).map(Some)
                 };
-                if let Some(color) = color {
+                if let Some(color) = checked_setting(color, key, line) {
                     match key {
                         "color_download" => self.colors.download = color,
                         "color_upload" => self.colors.upload = color,
@@ -341,48 +356,56 @@ impl Settings {
         let mut tray_badge = None;
         let mut taskbar_order = None;
         let mut legacy_performance_first = false;
-        for line in text.trim_start_matches('\u{feff}').lines() {
+        for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line_number = index + 1;
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
+                log::warn!(target: "tramoing::settings", "设置第 {line_number} 行缺少等号，已忽略");
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
             if let Some(key) = k.strip_prefix("game_overlay_") {
-                s.game_overlay.parse_setting(key, v);
+                s.game_overlay.parse_setting(key, v, line_number);
                 continue;
             }
             match k {
                 "tray_mode" => {
-                    if let Some(visibility) = parse_legacy_tray(v) {
+                    if let Some(visibility) = checked_setting(parse_legacy_tray(v), k, line_number)
+                    {
                         legacy_tray = Some(visibility);
                     }
                 }
                 "tray_icon" => {
                     tray_icon_present = true;
-                    if let Some(value) = parse_bool(v) {
+                    if let Some(value) = checked_setting(parse_bool(v), k, line_number) {
                         tray_icon = Some(value);
                     }
                 }
                 "theme" => {
-                    if let Some(m) = parse_theme(v) {
+                    if let Some(m) = checked_setting(parse_theme(v), k, line_number) {
                         s.theme = m;
                     }
                 }
                 "lang" => {
-                    if let Some(m) = parse_lang(v) {
+                    if let Some(m) = checked_setting(parse_lang(v), k, line_number) {
                         s.lang = m;
                     }
                 }
                 "max_apps" => {
-                    if let Ok(n) = v.parse::<usize>() {
+                    if let Some(n) = checked_setting(v.parse::<usize>().ok(), k, line_number) {
                         s.max_apps = snap_options(n);
+                        if s.max_apps != n {
+                            warn_adjusted(k, line_number);
+                        }
                     }
                 }
                 "pinned_apps" => {
-                    if let Ok(apps) = serde_json::from_str::<Vec<String>>(v) {
+                    if let Some(apps) =
+                        checked_setting(serde_json::from_str::<Vec<String>>(v).ok(), k, line_number)
+                    {
                         let mut seen = std::collections::HashSet::new();
                         s.pinned_apps = apps
                             .into_iter()
@@ -400,62 +423,79 @@ impl Settings {
                 // 旧版本这个键叫 row_limit，语义是「可视行数」。
                 // 读到时按新语义接住，别让升级把用户的选择重置成默认值。
                 "row_limit" => {
-                    if let Ok(n) = v.parse::<usize>() {
+                    if let Some(n) = checked_setting(v.parse::<usize>().ok(), k, line_number) {
                         s.max_apps = snap_options(n);
+                        if s.max_apps != n {
+                            warn_adjusted(k, line_number);
+                        }
                     }
                 }
                 "retention_days" => {
-                    if let Ok(n) = v.parse::<i64>() {
+                    if let Some(n) = checked_setting(v.parse::<i64>().ok(), k, line_number) {
                         s.retention_days = n.clamp(1, 365);
+                        if s.retention_days != n {
+                            warn_adjusted(k, line_number);
+                        }
                     }
                 }
                 "alert_mb" => {
-                    if let Ok(n) = v.parse::<u64>() {
+                    if let Some(n) = checked_setting(v.parse::<u64>().ok(), k, line_number) {
                         s.alert_mb = n.min(1024 * 1024);
+                        if s.alert_mb != n {
+                            warn_adjusted(k, line_number);
+                        }
                     }
                 }
                 "tray_color" => match v {
                     "on" | "true" | "1" => s.tray_color = true,
                     "off" | "false" | "0" => s.tray_color = false,
-                    _ => {}
+                    _ => {
+                        checked_setting::<bool>(None, k, line_number);
+                    }
                 },
                 "tray_badge" => {
-                    if let Some(value) = parse_bool(v) {
+                    if let Some(value) = checked_setting(parse_bool(v), k, line_number) {
                         tray_badge = Some(value);
                     }
                 }
                 "taskbar_performance_first" => {
-                    if let Some(value) = parse_bool(v) {
+                    if let Some(value) = checked_setting(parse_bool(v), k, line_number) {
                         legacy_performance_first = value;
                     }
                 }
                 "taskbar_order" => {
-                    if let Some(order) = TaskbarOrder::parse(v) {
+                    if let Some(order) = checked_setting(TaskbarOrder::parse(v), k, line_number) {
                         taskbar_order = Some(order);
                     }
                 }
                 "update_check" => match v {
                     "on" | "true" | "1" => s.update_check = true,
                     "off" | "false" | "0" => s.update_check = false,
-                    _ => {}
+                    _ => {
+                        checked_setting::<bool>(None, k, line_number);
+                    }
                 },
                 "performance_enabled" => {
-                    if let Some(value) = parse_bool(v) {
+                    if let Some(value) = checked_setting(parse_bool(v), k, line_number) {
                         s.performance_enabled = value;
                     }
                 }
                 "performance_temperature" => {
-                    if let Some(value) = parse_bool(v) {
+                    if let Some(value) = checked_setting(parse_bool(v), k, line_number) {
                         s.performance_temperature = value;
                     }
                 }
                 "performance_color" => {
-                    if let Some(value) = parse_bool(v) {
+                    if let Some(value) = checked_setting(parse_bool(v), k, line_number) {
                         s.performance_color = value;
                     }
                 }
                 "performance_interval" => {
-                    if let Ok(value @ (1 | 2 | 5)) = v.parse::<u64>() {
+                    if let Some(value) = checked_setting(
+                        v.parse::<u64>().ok().filter(|v| matches!(v, 1 | 2 | 5)),
+                        k,
+                        line_number,
+                    ) {
                         s.performance_interval = value;
                     }
                 }
@@ -465,7 +505,7 @@ impl Settings {
                     } else {
                         Rgb::from_hex(v).map(Some)
                     };
-                    if let Some(color) = color {
+                    if let Some(color) = checked_setting(color, k, line_number) {
                         match k {
                             "download_color" => s.display_colors.download = color,
                             "upload_color" => s.display_colors.upload = color,
@@ -475,12 +515,17 @@ impl Settings {
                     }
                 }
                 "last_check" => {
-                    if let Ok(n) = v.parse::<i64>() {
+                    if let Some(n) = checked_setting(v.parse::<i64>().ok(), k, line_number) {
                         s.last_check = n.max(0);
+                        if s.last_check != n {
+                            warn_adjusted(k, line_number);
+                        }
                     }
                 }
                 "last_check_result" => {
-                    if let Ok(result) = serde_json::from_str(v) {
+                    if let Some(result) =
+                        checked_setting(serde_json::from_str(v).ok(), k, line_number)
+                    {
                         s.last_check_result = result;
                     }
                 }
@@ -577,6 +622,17 @@ impl Settings {
 
 fn serialize_color(color: Option<Rgb>) -> String {
     color.map(Rgb::to_hex).unwrap_or_else(|| "auto".into())
+}
+
+fn checked_setting<T>(parsed: Option<T>, key: &str, line: usize) -> Option<T> {
+    if parsed.is_none() {
+        log::warn!(target: "tramoing::settings", "设置第 {line} 行的 {key} 无效，保留默认值或之前的有效值");
+    }
+    parsed
+}
+
+fn warn_adjusted(key: &str, line: usize) {
+    log::warn!(target: "tramoing::settings", "设置第 {line} 行的 {key} 超出支持范围，已调整到有效值");
 }
 
 /// 把任意数字吸附到界面上真实提供的三档。

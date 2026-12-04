@@ -17,7 +17,7 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,8 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 };
 
 use crate::agg::Aggregator;
-use crate::network::decode_event;
+use crate::network::{decode_event_checked, DecodeError};
+use crate::proto::NetworkHealth;
 
 /// `Microsoft-Windows-Kernel-Network`
 const PROVIDER: windows_sys::core::GUID =
@@ -44,6 +45,30 @@ const REAL_TIME_MODE: u32 = 0x0000_0100;
 
 /// 诊断开关：把每个事件的原始内容写进日志文件，用于校准事件表。
 static DUMP_EVENTS: AtomicBool = AtomicBool::new(false);
+static UNSUPPORTED_VERSIONS: AtomicU64 = AtomicU64::new(0);
+static MALFORMED_EVENTS: AtomicU64 = AtomicU64::new(0);
+static UNKNOWN_EVENTS: AtomicU64 = AtomicU64::new(0);
+static LAST_REJECTED_DESCRIPTOR: AtomicU64 = AtomicU64::new(0);
+static POISON_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Read outside the ETW callback; diagnostics and formatting belong to the
+/// one-second publishing thread, never to the high-volume event path.
+pub fn health() -> NetworkHealth {
+    NetworkHealth {
+        unsupported_versions: UNSUPPORTED_VERSIONS.load(Ordering::Relaxed),
+        malformed_events: MALFORMED_EVENTS.load(Ordering::Relaxed),
+        unknown_events: UNKNOWN_EVENTS.load(Ordering::Relaxed),
+    }
+}
+
+pub fn log_health() {
+    let health = health();
+    let descriptor = LAST_REJECTED_DESCRIPTOR.load(Ordering::Relaxed);
+    log::warn!(target: "tramoing::helper",
+        "ETW 网络事件解析异常：不支持的版本 {}，截断数据 {}，最近 id={} version={}；未知事件 {}",
+        health.unsupported_versions, health.malformed_events, descriptor >> 8, descriptor & 0xff,
+        UNKNOWN_EVENTS.load(Ordering::Relaxed));
+}
 
 /// StartTrace/ControlTrace write session metadata back into this allocation.
 /// Reserve both UTF-16 name slots, including their terminators, even for a
@@ -410,31 +435,61 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let event_id = rec.EventHeader.EventDescriptor.Id;
     let len = rec.UserDataLength as usize;
 
-    if rec.UserData.is_null() || len < 8 {
-        return;
-    }
-    let data = std::slice::from_raw_parts(rec.UserData as *const u8, len);
-    let pid = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
-    let size = u32::from_ne_bytes([data[4], data[5], data[6], data[7]]) as u64;
-
-    if DUMP_EVENTS.load(Ordering::Relaxed) {
-        let hex: String = data
+    let data = if rec.UserData.is_null() {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(rec.UserData as *const u8, len)
+    };
+    if DUMP_EVENTS.load(Ordering::Relaxed) && data.len() >= 8 {
+        let pid = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
+        let hex = data
             .iter()
             .take(24)
             .map(|b| format!("{b:02x}"))
             .collect::<Vec<_>>()
             .join(" ");
-        eprintln!("[etw] id={event_id} pid={pid} size={size} len={len} bytes={hex}");
         dump_event(event_id, pid, size, len, &hex);
     }
-
-    let Some(event) = decode_event(event_id, rec.EventHeader.EventDescriptor.Version, data) else {
-        return;
+    let version = rec.EventHeader.EventDescriptor.Version;
+    let event = match decode_event_checked(event_id, version, data) {
+        Ok(Some(event)) => event,
+        Ok(None) => return,
+        Err(error) => {
+            // ProcessTrace may also deliver its own session metadata. Unknown
+            // IDs are actionable only when they came from our network provider.
+            let provider = &rec.EventHeader.ProviderId;
+            if error == DecodeError::UnknownEvent
+                && !(provider.data1 == PROVIDER.data1
+                    && provider.data2 == PROVIDER.data2
+                    && provider.data3 == PROVIDER.data3
+                    && provider.data4 == PROVIDER.data4)
+            {
+                return;
+            }
+            LAST_REJECTED_DESCRIPTOR.store(
+                (u64::from(event_id) << 8) | u64::from(version),
+                Ordering::Relaxed,
+            );
+            match error {
+                DecodeError::UnsupportedVersion => &UNSUPPORTED_VERSIONS,
+                DecodeError::Truncated => &MALFORMED_EVENTS,
+                DecodeError::UnknownEvent => &UNKNOWN_EVENTS,
+            }
+            .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     };
     if let Some(sink) = (rec.UserContext as *const Mutex<Aggregator>).as_ref() {
-        if let Ok(mut agg) = sink.lock() {
-            agg.add(event.pid, event.dir, event.bytes);
-        }
+        // The publisher drains only in-memory counters under this short lock.
+        // try_lock would drop valid bytes during ordinary publication contention.
+        let mut agg = sink.lock().unwrap_or_else(|error| {
+            if !POISON_REPORTED.swap(true, Ordering::Relaxed) {
+                log::warn!(target: "tramoing::helper", "恢复已中毒的 ETW 累计器锁");
+            }
+            error.into_inner()
+        });
+        agg.add(event.pid, event.dir, event.bytes);
     }
 }
 
@@ -527,6 +582,31 @@ mod tests {
         };
         assert_eq!(rc, ERROR_SUCCESS, "private ControlTraceW stop: {rc}");
         std::mem::forget(session);
+    }
+
+    #[test]
+    fn callback_recovers_poison_without_losing_the_next_event() {
+        let sink = Mutex::new(Aggregator::new());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = sink.lock().unwrap();
+            panic!("inject a poisoned accumulator");
+        });
+        let mut payload = [0u8; 20];
+        payload[..4].copy_from_slice(&42u32.to_le_bytes());
+        payload[4..8].copy_from_slice(&123u32.to_le_bytes());
+        payload[8..16].copy_from_slice(&[192, 0, 2, 2, 192, 0, 2, 1]);
+        let mut record: EVENT_RECORD = unsafe { std::mem::zeroed() };
+        record.EventHeader.EventDescriptor.Id = 10;
+        record.UserContext = std::ptr::from_ref(&sink).cast_mut().cast();
+        record.UserData = payload.as_mut_ptr().cast();
+        record.UserDataLength = payload.len() as u16;
+        unsafe { on_event(&mut record) };
+        assert_eq!(
+            sink.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .total(),
+            (0, 123)
+        );
     }
 
     #[test]

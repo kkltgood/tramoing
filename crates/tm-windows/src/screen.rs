@@ -10,6 +10,7 @@ use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// 一块矩形，单位是**物理像素**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,16 @@ pub struct Rect {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+/// Work area of the monitor containing the pointer, in physical screen pixels.
+/// Used only when no visible taskbar entry can anchor a programmatic panel open.
+pub fn cursor_work_area() -> Option<Rect> {
+    let mut point = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return None;
+    }
+    work_area_at(point.x, point.y)
 }
 
 /// `(x, y)` 所在显示器的工作区。

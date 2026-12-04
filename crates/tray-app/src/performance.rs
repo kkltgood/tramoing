@@ -49,7 +49,7 @@ impl Worker {
                 let mut interval = interval;
                 let publish = |sample: &mut dyn FnMut() -> Reading| {
                     let reading = sample();
-                    *output.lock().unwrap() = Some(reading);
+                    *output.lock().unwrap_or_else(|error| error.into_inner()) = Some(reading);
                     wake();
                 };
                 publish(&mut sample);
@@ -289,9 +289,14 @@ impl Monitor {
         if worker.is_finished() {
             return None;
         }
-        worker.latest.lock().unwrap().clone().filter(|reading| {
-            reading.at.elapsed() <= self.active.interval * 3 + Duration::from_secs(2)
-        })
+        worker
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .filter(|reading| {
+                reading.at.elapsed() <= self.active.interval * 3 + Duration::from_secs(2)
+            })
     }
 }
 

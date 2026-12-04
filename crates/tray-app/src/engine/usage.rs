@@ -141,7 +141,7 @@ pub(super) struct Requests(Arc<Mutex<State>>);
 
 impl Requests {
     pub fn read(&self, range: Option<UsageRange>, wall: i64) -> Option<ChartResult> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if state.range != range {
             state.range = range;
             state.revision = state.revision.wrapping_add(1);
@@ -179,7 +179,7 @@ impl Requests {
     ) {
         let (_, to) = day_range(wall);
         let (revision, range, error) = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
             let Some(range) = state.range else {
                 if state.result.is_some()
                     && (state.current_range(to).is_none() || maintenance.totals_error().is_some())
@@ -204,7 +204,7 @@ impl Requests {
             Some(error) => Some(Err(error)),
             None => load(to, range),
         };
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if state.revision == revision {
             state.result = result;
         }

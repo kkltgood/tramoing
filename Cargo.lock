@@ -3845,6 +3845,7 @@ dependencies = [
 name = "tm-store"
 version = "0.2.9"
 dependencies = [
+ "log",
  "rusqlite",
  "tempfile",
  "tm-core",

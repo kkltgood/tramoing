@@ -81,19 +81,14 @@ impl AppRate {
 
 /// 把字节/秒格式化成菜单栏能塞下的短字符串。
 pub fn format_speed(bps: f64) -> String {
-    const K: f64 = 1024.0;
-    if bps < 1.0 {
+    if !bps.is_finite() || bps < 1.0 {
         return "0".to_owned();
     }
-    if bps < K {
-        format!("{bps:.0} B/s")
-    } else if bps < K * K {
-        format!("{:.1} KB/s", bps / K)
-    } else if bps < K * K * K {
-        format!("{:.1} MB/s", bps / (K * K))
-    } else {
-        format!("{:.2} GB/s", bps / (K * K * K))
+    if bps < 999.5 {
+        return format!("{bps:.0} B/s");
     }
+    let (value, unit, decimals) = scaled_bytes(bps);
+    format!("{value:.decimals$} {unit}/s")
 }
 
 /// 是否是「系统服务」：待在自己目录里、没有 `.app` 外壳的可执行文件。
@@ -149,17 +144,23 @@ pub fn pretty_name(key: &str) -> String {
 
 /// 把累计字节格式化成 "1.24 GB" 这种。
 pub fn format_bytes(bytes: u64) -> String {
-    const K: f64 = 1024.0;
-    let b = bytes as f64;
-    if b < K {
-        format!("{bytes} B")
-    } else if b < K * K {
-        format!("{:.1} KB", b / K)
-    } else if b < K * K * K {
-        format!("{:.1} MB", b / (K * K))
-    } else {
-        format!("{:.2} GB", b / (K * K * K))
+    if bytes < 1024 {
+        return format!("{bytes} B");
     }
+    let (value, unit, decimals) = scaled_bytes(bytes as f64);
+    format!("{value:.decimals$} {unit}")
+}
+
+fn scaled_bytes(bytes: f64) -> (f64, &'static str, usize) {
+    let mut value = bytes / 1024.0;
+    let units = ["KB", "MB", "GB", "TB", "PB", "EB"];
+    for (index, unit) in units.into_iter().enumerate() {
+        if value < 1024.0 || index == units.len() - 1 {
+            return (value, unit, if index < 2 { 1 } else { 2 });
+        }
+        value /= 1024.0;
+    }
+    unreachable!()
 }
 
 #[cfg(test)]
@@ -170,6 +171,10 @@ mod tests {
     fn format_speed_scales() {
         assert_eq!(format_speed(0.0), "0");
         assert_eq!(format_speed(999.0), "999 B/s");
+        assert_eq!(format_speed(999.5), "1.0 KB/s");
+        assert_eq!(format_speed(1023.9), "1.0 KB/s");
+        assert_eq!(format_speed(f64::NAN), "0");
+        assert_eq!(format_speed(5.0 * 1024_f64.powi(4)), "5.00 TB/s");
         assert_eq!(format_speed(1536.0), "1.5 KB/s");
         assert_eq!(format_speed(2.5 * 1024.0 * 1024.0), "2.5 MB/s");
     }
@@ -177,6 +182,8 @@ mod tests {
     #[test]
     fn format_bytes_scales() {
         assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(5 * 1024_u64.pow(4)), "5.00 TB");
+        assert_eq!(format_bytes(2 * 1024_u64.pow(5)), "2.00 PB");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
     }

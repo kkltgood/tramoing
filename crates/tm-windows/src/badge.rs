@@ -218,6 +218,12 @@ impl TaskbarBadge {
         }
     }
 
+    /// Visible taskbar entry in physical screen pixels, for programmatic panel opens.
+    pub fn rect(&self) -> Option<Rect> {
+        // SAFETY: this UI-thread-owned handle is only queried, never retained by Windows.
+        unsafe { visible_screen_rect(self.state.hwnd.get()) }
+    }
+
     /// None 表示禁用。成功时窗口的 GetParent 必须是当前 Shell_TrayWnd。
     pub fn update(&mut self, content: Option<Content>) -> Result<(), &'static str> {
         let Some(content) = content.filter(|c| c.visible_items().next().is_some()) else {
@@ -667,6 +673,16 @@ unsafe fn screen_rect(hwnd: HWND) -> Option<Rect> {
         h: r.bottom - r.top,
     })
 }
+
+unsafe fn visible_screen_rect(hwnd: HWND) -> Option<Rect> {
+    // A failed layout keeps its HWND but hides it until the next successful update.
+    // Such a window must not supply a stale anchor, nor may a destroyed/empty one.
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+        return None;
+    }
+    screen_rect(hwnd).filter(|rect| rect.w > 0 && rect.h > 0)
+}
+
 unsafe fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
@@ -679,6 +695,63 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CLICKS: AtomicUsize = AtomicUsize::new(0);
     static REORDERS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn panel_anchor_ignores_hidden_empty_and_destroyed_windows() {
+        // An off-screen STATIC window exercises native visibility without touching
+        // Explorer, activating a window, or changing the user's taskbar layout.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                160,
+                48,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null(), "{}", std::io::Error::last_os_error());
+            struct Window(HWND);
+            impl Drop for Window {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe { DestroyWindow(self.0) };
+                    }
+                }
+            }
+            let mut window = Window(hwnd);
+            assert_eq!(visible_screen_rect(null_mut()), None);
+            assert_eq!(visible_screen_rect(hwnd), None);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let expected = screen_rect(hwnd).unwrap();
+            assert!(expected.w > 0 && expected.h > 0);
+            assert_eq!(visible_screen_rect(hwnd), Some(expected));
+            ShowWindow(hwnd, SW_HIDE);
+            assert_eq!(visible_screen_rect(hwnd), None);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    48,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER
+                ),
+                0
+            );
+            assert_eq!(visible_screen_rect(hwnd), None);
+            assert_ne!(DestroyWindow(hwnd), 0);
+            window.0 = null_mut();
+            assert_eq!(visible_screen_rect(hwnd), None);
+        }
+    }
 
     pub(super) fn order(performance_first: bool) -> TaskbarOrder {
         TaskbarOrder::new([if performance_first {

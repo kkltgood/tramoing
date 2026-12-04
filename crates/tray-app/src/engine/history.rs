@@ -7,6 +7,7 @@ use tm_store::Store;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 const PRUNE_RETRY: Duration = Duration::from_secs(30);
 const PRUNE_RETRY_MAX: Duration = Duration::from_secs(300);
+const PRUNE_BATCH_ROWS: usize = 5000;
 
 /// Include the current partial minute and 1,439 preceding minute buckets.
 /// Both ends are fixed from one wall-clock reading; future buckets are excluded.
@@ -121,7 +122,9 @@ impl Maintenance {
         // Keep recording and querying history until its real retention is known.
         if days > 0 {
             self.prune(now, wall, days, |before| {
-                store.prune_before(before).map_err(|e| e.to_string())
+                store
+                    .prune_before_batch(before, PRUNE_BATCH_ROWS)
+                    .map_err(|e| e.to_string())
             });
         }
         self.query(wall, |from, to| {
@@ -172,6 +175,14 @@ impl Maintenance {
         // can use a future Instant without waiting on wall time.
         self.prune
             .completed(now.max(Instant::now()), result.is_ok());
+        if result
+            .as_ref()
+            .is_ok_and(|removed| *removed == PRUNE_BATCH_ROWS)
+        {
+            // Continue on the next normal flush, yielding to current history
+            // writes and chart requests before deleting another bounded batch.
+            self.prune.next = Some(now.max(Instant::now()) + super::FLUSH_EVERY);
+        }
         record(
             &mut self.issues.prune,
             result.map(|_| ()),
@@ -214,6 +225,23 @@ impl Maintenance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_prune_batches_yield_between_flushes_until_cleanup_finishes() {
+        let start = Instant::now() + Duration::from_secs(60);
+        let mut maintenance = Maintenance::default();
+        maintenance.prune(start, 100_000, 30, |_| Ok(PRUNE_BATCH_ROWS));
+        maintenance.prune(
+            start + super::super::FLUSH_EVERY - Duration::from_secs(1),
+            100_000,
+            30,
+            |_| panic!("must yield between batches"),
+        );
+        maintenance.prune(start + super::super::FLUSH_EVERY, 100_000, 30, |_| Ok(2));
+        maintenance.prune(start + super::super::FLUSH_EVERY * 2, 100_000, 30, |_| {
+            panic!("completed cleanup waits an hour")
+        });
+    }
 
     #[test]
     fn prune_runs_on_open_and_setting_changes_then_waits_an_hour_after_success() {

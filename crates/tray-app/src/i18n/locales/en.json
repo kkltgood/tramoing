@@ -359,7 +359,7 @@
   "ui.network_rules_need_verification": "Network rules need verification",
   "ui.network_speed": "Network speed",
   "ui.no_cpu_temperature_sensor_is_available_a_running": "No CPU temperature sensor is available. A running LibreHardwareMonitor / OpenHardwareMonitor can also provide readings.",
-  "ui.no_local_ip_address_available": "No local IP address available",
+  "ui.no_local_ip_address_available": "No usable local IP address was detected. This does not necessarily mean you are offline.",
   "ui.no_traffic_in_this_window": "No traffic in this window",
   "ui.no_traffic_right_now": "No traffic right now",
   "ui.off": "Off",

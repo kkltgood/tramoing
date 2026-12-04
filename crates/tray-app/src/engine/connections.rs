@@ -21,7 +21,7 @@ pub struct Details {
 struct State {
     app: Option<AppKey>,
     revision: u64,
-    details: Option<Details>,
+    details: Option<Arc<Details>>,
 }
 
 #[derive(Clone, Default)]
@@ -29,7 +29,7 @@ pub struct Requests(Arc<Mutex<State>>);
 
 impl Requests {
     pub fn select(&self, app: Option<AppKey>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if state.app != app {
             state.app = app;
             state.revision = state.revision.wrapping_add(1);
@@ -37,8 +37,8 @@ impl Requests {
         }
     }
 
-    pub fn details(&self, app: &AppKey) -> Option<Details> {
-        let state = self.0.lock().unwrap();
+    pub fn details(&self, app: &AppKey) -> Option<Arc<Details>> {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         (state.app.as_ref() == Some(app))
             .then(|| state.details.clone())
             .flatten()
@@ -48,13 +48,20 @@ impl Requests {
 pub struct Worker {
     requests: Requests,
     last_query: Option<(u64, Instant)>,
+    #[cfg(any(windows, test))]
+    query: Option<std::thread::JoinHandle<QueryResult>>,
 }
+
+#[cfg(any(windows, test))]
+type QueryResult = (u64, Instant, Result<ConnectionReport, String>);
 
 impl Worker {
     pub fn new(requests: Requests) -> Self {
         Self {
             requests,
             last_query: None,
+            #[cfg(any(windows, test))]
+            query: None,
         }
     }
 
@@ -67,18 +74,65 @@ impl Worker {
         now: Instant,
         query: impl FnOnce(&AppKey) -> Result<ConnectionReport, String>,
     ) {
+        let Some((app, revision)) = self.request_at(now) else {
+            return;
+        };
+        self.complete(revision, now, query(&app));
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn refresh_async(
+        &mut self,
+        query: impl FnOnce(&AppKey) -> Result<ConnectionReport, String> + Send + 'static,
+    ) {
+        if let Some(job) = self.query.as_ref() {
+            if !job.is_finished() {
+                return;
+            }
+            if let Some(job) = self.query.take() {
+                if let Ok((revision, at, result)) = job.join() {
+                    self.complete(revision, at, result);
+                }
+            }
+        }
+        let now = Instant::now();
+        let Some((app, revision)) = self.request_at(now) else {
+            return;
+        };
+        match std::thread::Builder::new()
+            .name("connections".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| query(&app)))
+                    .unwrap_or_else(|_| Err("连接详情查询线程异常".into()));
+                (revision, Instant::now(), result)
+            }) {
+            Ok(job) => self.query = Some(job),
+            Err(error) => {
+                self.complete(revision, now, Err(format!("无法启动连接详情查询：{error}")))
+            }
+        }
+    }
+
+    fn request_at(&mut self, now: Instant) -> Option<(AppKey, u64)> {
         let (app, revision) = {
-            let state = self.requests.0.lock().unwrap();
-            let Some(app) = state.app.clone() else { return };
+            let state = self
+                .requests
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let app = state.app.clone()?;
             (app, state.revision)
         };
         if self.last_query.is_some_and(|(last, at)| {
             last == revision && now.saturating_duration_since(at) < REFRESH_INTERVAL
         }) {
-            return;
+            return None;
         }
         self.last_query = Some((revision, now));
-        let mut result = query(&app);
+        Some((app, revision))
+    }
+
+    fn complete(&self, revision: u64, now: Instant, mut result: Result<ConnectionReport, String>) {
         let (total, established, listening) = if let Ok(report) = &mut result {
             report.connections.sort_by(|a, b| {
                 display_priority(a)
@@ -102,16 +156,20 @@ impl Worker {
         } else {
             (0, 0, 0)
         };
-        let mut state = self.requests.0.lock().unwrap();
+        let mut state = self
+            .requests
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         // A hidden panel or a new selection invalidates any in-flight query.
         if state.revision == revision {
-            state.details = Some(Details {
+            state.details = Some(Arc::new(Details {
                 updated_at: now,
                 total,
                 established,
                 listening,
                 result,
-            });
+            }));
         }
     }
 }
@@ -141,6 +199,11 @@ mod tests {
         requests.select(Some(AppKey::from("a")));
         worker.refresh_at(now, |_| Ok(ConnectionReport::default()));
         assert!(requests.details(&AppKey::from("a")).is_some());
+        let first = requests.details(&AppKey::from("a")).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &requests.details(&AppKey::from("a")).unwrap()
+        ));
         worker.refresh_at(now + Duration::from_secs(1), |_| panic!("must throttle"));
         worker.refresh_at(now + Duration::from_secs(2), |_| {
             requests.select(Some(AppKey::from("b")));
@@ -156,6 +219,50 @@ mod tests {
             .is_err());
         requests.select(None);
         assert!(requests.details(&AppKey::from("b")).is_none());
+    }
+
+    #[test]
+    fn background_query_does_not_block_sampling_or_publish_an_obsolete_selection() {
+        let requests = Requests::default();
+        requests.select(Some(AppKey::from("a")));
+        let mut worker = Worker::new(requests.clone());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        worker.refresh_async(move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(ConnectionReport::default())
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        requests.select(Some(AppKey::from("b")));
+        worker.refresh_async(|_| panic!("at most one OS query can be running"));
+        assert!(requests.details(&AppKey::from("b")).is_none());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.query.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        worker.refresh_async(|app| {
+            assert_eq!(app.as_str(), "b");
+            Err("new selection".into())
+        });
+        assert!(requests.details(&AppKey::from("a")).is_none());
+        assert!(requests.details(&AppKey::from("b")).is_none());
+        while !worker.query.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        worker.refresh_async(|_| panic!("query must respect the refresh interval"));
+        assert_eq!(
+            requests
+                .details(&AppKey::from("b"))
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap_err(),
+            "new selection"
+        );
     }
 
     #[test]
@@ -187,16 +294,16 @@ mod tests {
         });
         let details = requests.details(&AppKey::from("a")).unwrap();
         assert_eq!(details.total, 250);
-        let report = details.result.unwrap();
+        let report = details.result.as_ref().unwrap();
         assert_eq!(report.warning.as_deref(), Some("TCP/IPv6: unavailable"));
         assert_eq!(report.unverified_processes, 7);
-        let rows = report.connections;
+        let rows = &report.connections;
         assert_eq!(rows.len(), DISPLAY_LIMIT);
         assert_eq!(rows[0].local.port, 0);
         worker.refresh_at(now + REFRESH_INTERVAL, |_| Err("offline".into()));
         let details = requests.details(&AppKey::from("a")).unwrap();
         assert_eq!(details.total, 0);
-        assert_eq!(details.result.unwrap_err(), "offline");
+        assert_eq!(details.result.as_ref().unwrap_err(), "offline");
     }
 
     #[test]
@@ -241,7 +348,7 @@ mod tests {
             (details.total, details.established, details.listening),
             (251, 1, 250)
         );
-        let rows = details.result.unwrap().connections;
+        let rows = &details.result.as_ref().unwrap().connections;
         assert_eq!(rows.len(), DISPLAY_LIMIT);
         assert_eq!(rows[0].state, ConnectionState::Established);
     }

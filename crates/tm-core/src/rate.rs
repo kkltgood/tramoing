@@ -64,6 +64,8 @@ impl RateCalculator {
     }
 
     /// 喂入一帧采样，返回按速率降序排好的应用列表。
+    /// Call `take_deltas` after each update before feeding another frame; deltas
+    /// belong to that update only, including an empty jitter/baseline update.
     ///
     /// 第一帧只建立基线，返回空列表（此时没有速率可言）。
     ///

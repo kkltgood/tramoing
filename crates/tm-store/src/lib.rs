@@ -177,8 +177,20 @@ impl Store {
         let store = Self::from_connection(conn)?;
         store.migrate()?;
         // WAL 让「后台写入」和「界面查询」不会互相卡住
-        let _ = store.conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = store.conn.pragma_update(None, "synchronous", "NORMAL");
+        match store
+            .conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| {
+                row.get::<_, String>(0)
+            }) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+            Ok(mode) => {
+                log::warn!(target: "tramoing::store", "历史库未启用 WAL，当前日志模式为 {mode}")
+            }
+            Err(error) => log::warn!(target: "tramoing::store", "历史库启用 WAL 失败：{error}"),
+        }
+        if let Err(error) = store.conn.pragma_update(None, "synchronous", "NORMAL") {
+            log::warn!(target: "tramoing::store", "历史库设置同步模式失败：{error}");
+        }
         Ok(store)
     }
 
@@ -389,6 +401,15 @@ impl Store {
             .execute("DELETE FROM samples WHERE minute < ?1", params![before])?)
     }
 
+    /// Remove a bounded number of oldest records, releasing the write lock
+    /// between maintenance cycles. Freed SQLite pages can be reused by writes.
+    pub fn prune_before_batch(&mut self, before: i64, limit: usize) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM samples WHERE (minute, app) IN (SELECT minute, app FROM samples WHERE minute < ?1 ORDER BY minute, app LIMIT ?2)",
+            params![before, limit.min(i64::MAX as usize) as i64],
+        )?)
+    }
+
     /// 库里一共多少行，用于设置页显示占用。
     pub fn row_count(&self) -> Result<u64, StoreError> {
         let n: i64 = self
@@ -560,6 +581,22 @@ pub fn prepare_data_dir() -> Result<(), StoreError> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn pruning_batches_are_bounded_and_keep_the_cutoff_minute() {
+        let mut store = Store::open_memory().unwrap();
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let rows: Vec<_> = (0..7)
+            .map(|index| (AppKey::new(format!("app-{index}")), 1, 2))
+            .collect();
+        store.add_deltas(at(60), &rows).unwrap();
+        store.add_deltas(at(120), &rows[..1]).unwrap();
+        for (removed, remaining) in [(3, 5), (3, 2), (1, 1), (0, 1)] {
+            assert_eq!(store.prune_before_batch(120, 3).unwrap(), removed);
+            assert_eq!(store.row_count().unwrap(), remaining);
+        }
+        assert_eq!(store.total_between(120, 180).unwrap(), (1, 2));
+    }
 
     #[test]
     fn background_writer_bounds_lock_wait_and_recovers_on_the_same_connection() {

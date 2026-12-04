@@ -61,6 +61,13 @@ impl From<std::io::Error> for SamplerError {
 pub trait Sampler: Send {
     fn sample(&mut self) -> Result<Vec<ProcSample>, SamplerError>;
 
+    /// A successful frame can still be incomplete, for example when the source
+    /// rejects an unsupported event. Report that separately from transport failure
+    /// so valid counters continue to be recorded without triggering a restart.
+    fn warning(&self) -> Option<String> {
+        None
+    }
+
     /// Current sockets owned by this application, queried only while details are visible.
     /// This must not change traffic counters or infer the original destination of a proxy.
     fn connections(&mut self, _app: &AppKey) -> Result<ConnectionReport, SamplerError> {
@@ -78,6 +85,8 @@ pub trait Sampler: Send {
     }
 
     /// true 表示计数器由采集器从零累计，新应用的首批字节可以直接计入。
+    /// Do not enable this for lifetime OS counters: a newly seen PID must contain
+    /// only bytes observed since collection began, or its first value becomes a spike.
     fn counters_start_at_zero(&self) -> bool {
         false
     }

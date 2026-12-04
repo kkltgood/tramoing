@@ -14,17 +14,17 @@ pub(super) enum Kind {
     Bound,
 }
 
-pub(super) struct Group<'a> {
+pub(super) struct Group {
     pub kind: Kind,
     pub protocol: ConnectionProtocol,
-    pub endpoint: &'a ConnectionEndpoint,
-    pub rows: Vec<&'a Connection>,
+    pub endpoint: ConnectionEndpoint,
+    pub rows: Vec<Connection>,
 }
 
-impl Group<'_> {
+impl Group {
     /// State/PID/local-port churn must not collapse an expanded destination.
     pub fn id(&self) -> egui::Id {
-        egui::Id::new(("connection-group", self.kind, self.protocol, self.endpoint))
+        egui::Id::new(("connection-group", self.kind, self.protocol, &self.endpoint))
     }
 
     pub fn uniform_state(&self) -> Option<ConnectionState> {
@@ -36,7 +36,7 @@ impl Group<'_> {
     }
 }
 
-pub(super) fn collect(rows: &[Connection]) -> Vec<Group<'_>> {
+pub(super) fn collect(rows: &[Connection]) -> Vec<Group> {
     // Sort by section, displayed endpoint, then protocol. Endpoint references
     // compare by value, so independently allocated strings still coalesce.
     let mut grouped =
@@ -74,8 +74,8 @@ pub(super) fn collect(rows: &[Connection]) -> Vec<Group<'_>> {
             Group {
                 kind,
                 protocol,
-                endpoint,
-                rows,
+                endpoint: endpoint.clone(),
+                rows: rows.into_iter().cloned().collect(),
             }
         })
         .collect()
@@ -131,7 +131,7 @@ mod tests {
         let groups = collect(&rows);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].kind, Kind::Remote);
-        assert_eq!(groups[0].endpoint, &endpoint("198.51.100.2", 443));
+        assert_eq!(groups[0].endpoint, endpoint("198.51.100.2", 443));
         assert_eq!(
             groups[0]
                 .rows
@@ -205,9 +205,9 @@ mod tests {
         let groups = collect(&rows);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].kind, Kind::Remote);
-        assert_eq!(groups[0].endpoint, &endpoint("192.0.2.53", 53));
+        assert_eq!(groups[0].endpoint, endpoint("192.0.2.53", 53));
         assert_eq!(groups[1].kind, Kind::Bound);
-        assert_eq!(groups[1].endpoint, &endpoint("127.0.0.1", 5353));
+        assert_eq!(groups[1].endpoint, endpoint("127.0.0.1", 5353));
         assert_eq!(groups[1].rows.len(), 2);
         assert!(groups[1].rows.iter().all(|row| row.remote.is_none()));
     }
@@ -226,8 +226,8 @@ mod tests {
         let groups = collect(&rows);
         assert_eq!(groups.len(), 2);
         assert!(groups.iter().all(|group| group.kind == Kind::Listener));
-        assert_eq!(groups[0].endpoint, &endpoint("fe80::1%en0", 8080));
-        assert_eq!(groups[1].endpoint, &endpoint("fe80::1%en1", 8080));
+        assert_eq!(groups[0].endpoint, endpoint("fe80::1%en0", 8080));
+        assert_eq!(groups[1].endpoint, endpoint("fe80::1%en1", 8080));
         assert_ne!(groups[0].id(), groups[1].id());
         assert_eq!(groups[0].uniform_state(), Some(ConnectionState::Listen));
     }

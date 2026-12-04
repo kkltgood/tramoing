@@ -1023,3 +1023,36 @@ fn list_scrollbars(output: &egui::FullOutput) -> impl Iterator<Item = egui::Rect
 fn has_list_scrollbar(output: &egui::FullOutput) -> bool {
     list_scrollbars(output).next().is_some()
 }
+
+#[test]
+fn group_cache_reuses_equal_snapshots_and_invalidates_changed_records() {
+    let ctx = egui::Context::default();
+    let app = AppKey::from("test");
+    let mut details = details(rows(false));
+    let mut previous = None;
+    let mut current = None;
+    let mut render_cache = |details: &Details| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                current = Some(cached_groups(
+                    ui,
+                    &app,
+                    details,
+                    &details.result.as_ref().unwrap().connections,
+                ));
+            });
+        });
+        current.take().unwrap()
+    };
+    for _ in 0..2 {
+        let groups = render_cache(&details);
+        if let Some(previous) = previous.as_ref() {
+            assert!(Arc::ptr_eq(previous, &groups));
+        }
+        previous = Some(groups);
+    }
+    details.result.as_mut().unwrap().connections[0].state = ConnectionState::CloseWait;
+    let updated = render_cache(&details);
+    assert!(!Arc::ptr_eq(previous.as_ref().unwrap(), &updated));
+    assert_eq!(updated[0].uniform_state(), None);
+}

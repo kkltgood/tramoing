@@ -22,6 +22,7 @@ pub(in crate::app) struct Viewport {
     start_time: Option<f64>,
     drag_origin: Option<(f64, f64)>,
     plot_hit: Option<PlotHit>,
+    pub(super) cache: super::cache::PlotCache,
 }
 
 impl Viewport {

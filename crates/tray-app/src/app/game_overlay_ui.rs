@@ -14,7 +14,7 @@ impl App {
             .game_overlay
             .update(&mut self.settings.game_overlay, network, self.lang)
         {
-            self.save_settings();
+            self.overlay_settings_pending = true;
         }
         if self.settings.game_overlay.enabled {
             ctx.request_repaint_after(Duration::from_millis(500));

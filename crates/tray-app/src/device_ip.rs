@@ -104,6 +104,7 @@ impl Drop for Monitor {
 struct Candidate {
     address: IpAddr,
     metric: u32,
+    configured_link_local: bool,
 }
 
 fn usable(address: IpAddr) -> bool {
@@ -125,10 +126,35 @@ fn usable(address: IpAddr) -> bool {
     }
 }
 
+// Some networks explicitly assign 169.254/16 addresses with a default gateway.
+// Distinguish those from automatic link-local fallback without treating a prefix
+// alone as evidence that the interface is disconnected.
+#[cfg(any(windows, test))]
+fn configured_link_local_v4(
+    address: Ipv4Addr,
+    prefix_length: u8,
+    explicitly_configured: bool,
+    gateways: &[Ipv4Addr],
+) -> bool {
+    if !address.is_link_local() || !explicitly_configured || !(1..=32).contains(&prefix_length) {
+        return false;
+    }
+    let mask = u32::MAX << (32 - prefix_length);
+    gateways.iter().any(|gateway| {
+        (usable(IpAddr::V4(*gateway)) || gateway.is_link_local())
+            && *gateway != address
+            && u32::from(*gateway) & mask == u32::from(address) & mask
+    })
+}
+
 fn choose(candidates: impl IntoIterator<Item = Candidate>, routes: &[IpAddr]) -> Option<IpAddr> {
     candidates
         .into_iter()
-        .filter(|candidate| usable(candidate.address))
+        .filter(|candidate| {
+            usable(candidate.address)
+                || (candidate.configured_link_local
+                    && matches!(candidate.address, IpAddr::V4(ip) if ip.is_link_local()))
+        })
         .min_by_key(|candidate| {
             (
                 candidate.address.is_ipv6(),
@@ -258,6 +284,7 @@ mod platform {
                     addresses.push(Candidate {
                         address,
                         metric: libc::if_nametoindex(interface.ifa_name),
+                        configured_link_local: false,
                     });
                 }
             }
@@ -296,14 +323,15 @@ mod platform {
         Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
         NetworkManagement::{
             IpHelper::{
-                GetAdaptersAddresses, GetIfEntry2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-                GAA_FLAG_SKIP_MULTICAST, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
-                IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
+                GetAdaptersAddresses, GetIfEntry2, GAA_FLAG_INCLUDE_GATEWAYS,
+                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+                IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
             },
             Ndis::IfOperStatusUp,
         },
         Networking::WinSock::{
-            IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+            IpDadStatePreferred, IpPrefixOriginDhcp, IpPrefixOriginManual, IpSuffixOriginDhcp,
+            IpSuffixOriginManual, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
         },
     };
 
@@ -317,7 +345,10 @@ mod platform {
             let status = unsafe {
                 GetAdaptersAddresses(
                     u32::from(AF_UNSPEC),
-                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                    GAA_FLAG_SKIP_ANYCAST
+                        | GAA_FLAG_SKIP_MULTICAST
+                        | GAA_FLAG_SKIP_DNS_SERVER
+                        | GAA_FLAG_INCLUDE_GATEWAYS,
                     std::ptr::null(),
                     head,
                     &mut size,
@@ -348,6 +379,22 @@ mod platform {
                         || row.InterfaceAndOperStatusFlags._bitfield & 1 == 0
                     {
                         continue;
+                    }
+                    let mut gateways = Vec::new();
+                    let mut gateway = adapter.FirstGatewayAddress;
+                    while !gateway.is_null() {
+                        let item = &*gateway;
+                        gateway = item.Next;
+                        let socket = item.Address.lpSockaddr;
+                        if !socket.is_null()
+                            && item.Address.iSockaddrLength
+                                >= std::mem::size_of::<SOCKADDR_IN>() as i32
+                            && (*socket).sa_family == AF_INET
+                        {
+                            let socket = &*socket.cast::<SOCKADDR_IN>();
+                            gateways
+                                .push(Ipv4Addr::from(socket.sin_addr.S_un.S_addr.to_ne_bytes()));
+                        }
                     }
                     let mut unicast = adapter.FirstUnicastAddress;
                     while !unicast.is_null() {
@@ -385,7 +432,25 @@ mod platform {
                             }
                             _ => continue,
                         };
-                        addresses.push(Candidate { address, metric });
+                        let configured_link_local = match address {
+                            IpAddr::V4(ip) => configured_link_local_v4(
+                                ip,
+                                item.OnLinkPrefixLength,
+                                // DHCP being enabled on the adapter is insufficient:
+                                // APIPA also occurs on DHCP-enabled adapters.
+                                (item.PrefixOrigin == IpPrefixOriginDhcp
+                                    || item.PrefixOrigin == IpPrefixOriginManual)
+                                    && (item.SuffixOrigin == IpSuffixOriginDhcp
+                                        || item.SuffixOrigin == IpSuffixOriginManual),
+                                &gateways,
+                            ),
+                            IpAddr::V6(_) => false,
+                        };
+                        addresses.push(Candidate {
+                            address,
+                            metric,
+                            configured_link_local,
+                        });
                     }
                 }
             }
@@ -414,6 +479,71 @@ mod tests {
         Candidate {
             address: ip(value),
             metric,
+            configured_link_local: false,
+        }
+    }
+
+    #[test]
+    fn displays_explicit_link_local_address_with_its_subnet_gateway() {
+        let address = Ipv4Addr::new(169, 254, 200, 65);
+        let gateways = [Ipv4Addr::new(169, 254, 200, 1)];
+        let wifi = Candidate {
+            address: IpAddr::V4(address),
+            metric: 20,
+            configured_link_local: configured_link_local_v4(address, 24, true, &gateways),
+        };
+        // Matches the reported DHCP lease. Route probing may fail or follow a VPN.
+        for routes in [vec![], vec![wifi.address], vec![ip("198.18.0.1")]] {
+            assert_eq!(choose([wifi], &routes), Some(wifi.address));
+        }
+        assert_eq!(
+            choose([candidate("192.168.1.4", 1), wifi], &[wifi.address]),
+            Some(wifi.address)
+        );
+    }
+
+    #[test]
+    fn automatic_link_local_and_missing_or_unrelated_gateways_stay_excluded() {
+        let address = Ipv4Addr::new(169, 254, 200, 65);
+        let gateway = Ipv4Addr::new(169, 254, 200, 1);
+        assert!(!configured_link_local_v4(address, 24, false, &[gateway]));
+        assert!(!configured_link_local_v4(address, 24, true, &[]));
+        for invalid in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 201, 1),
+            address,
+        ] {
+            assert!(!configured_link_local_v4(address, 24, true, &[invalid]));
+        }
+        for prefix in [0, 33, 255] {
+            assert!(!configured_link_local_v4(address, prefix, true, &[gateway]));
+        }
+        // A selected route alone does not turn APIPA into an eligible address.
+        assert_eq!(
+            choose([candidate("169.254.200.65", 1)], &[address.into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn link_local_exception_does_not_admit_other_unusable_addresses() {
+        for address in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::123",
+            "ff02::1",
+            "::ffff:169.254.200.65",
+        ] {
+            let mut candidate = candidate(address, 0);
+            candidate.configured_link_local = true;
+            assert_eq!(choose([candidate], &[]), None, "{address}");
         }
     }
 

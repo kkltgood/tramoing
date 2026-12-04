@@ -56,6 +56,15 @@ pub fn connection_reveal(progress: f32) -> f32 {
 
 /// Exercise the repeated peer and long-address layouts without live sockets.
 pub fn connection_details(
+    details: Option<std::sync::Arc<crate::engine::connections::Details>>,
+) -> Option<std::sync::Arc<crate::engine::connections::Details>> {
+    if !enabled() {
+        return details;
+    }
+    capture_connection_details(details.map(|value| (*value).clone())).map(std::sync::Arc::new)
+}
+
+fn capture_connection_details(
     details: Option<crate::engine::connections::Details>,
 ) -> Option<crate::engine::connections::Details> {
     if !enabled() {

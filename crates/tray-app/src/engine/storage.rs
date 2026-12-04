@@ -171,7 +171,11 @@ impl Client {
     }
 
     pub fn status(&self) -> Status {
-        let mut status = self.status.lock().unwrap().clone();
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         let stalled = if self
             .worker
             .as_ref()
@@ -205,7 +209,11 @@ impl Client {
 
     pub fn finish(&mut self) {
         if let Some(handle) = self.worker.take() {
-            *self.final_batch.lock().unwrap() = Some(std::mem::take(&mut self.pending));
+            *self
+                .final_batch
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                Some(std::mem::take(&mut self.pending));
             self.stopping.store(true, Ordering::Release);
             self.sender.take();
             if handle.join().is_err() {
@@ -213,7 +221,12 @@ impl Client {
             }
             // A worker that already exited after a panic cannot consume the
             // final sampler batch. Preserve it here during shutdown only.
-            if let Some(batch) = self.final_batch.lock().unwrap().take() {
+            if let Some(batch) = self
+                .final_batch
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
                 if !self.mock {
                     if let Err(error) = batch.save_recovery_to(&self.recovery_dir) {
                         super::log_error(&format!("退出时保留待恢复历史失败：{error}"));
@@ -288,7 +301,11 @@ impl<F: FnMut() -> Result<Store, tm_store::StoreError>> Worker<F> {
             self.pending = batch;
             self.cycle(true);
         }
-        let final_batch = self.final_batch.lock().unwrap().take();
+        let final_batch = self
+            .final_batch
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         if let Some(batch) = final_batch {
             self.report_unpreserved();
             self.pending = batch;
@@ -341,7 +358,10 @@ impl<F: FnMut() -> Result<Store, tm_store::StoreError>> Worker<F> {
             append(&mut status.totals_error, error);
             append(&mut status.error, error);
         }
-        *self.status.lock().unwrap() = status;
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = status;
     }
 
     fn preserve(&mut self) {

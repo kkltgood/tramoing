@@ -47,6 +47,40 @@ const PTY_ROWS: u16 = 60;
 /// 合成 pid 的起点。真实 pid 不会到这里，避免和进程表混淆。
 const SYNTH_PID_BASE: u32 = 1_000_000;
 
+#[derive(Default)]
+struct ParseWarnings {
+    reported_lines: usize,
+    reported_unparsed: usize,
+    last_report: Option<Instant>,
+}
+
+impl ParseWarnings {
+    fn take(&mut self, parser: &FlowParser, now: Instant, force: bool) -> Option<(usize, usize)> {
+        if parser.unparsed == self.reported_unparsed
+            || (!force
+                && self
+                    .last_report
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60)))
+        {
+            return None;
+        }
+        let counts = (
+            parser.unparsed.saturating_sub(self.reported_unparsed),
+            parser.lines_seen.saturating_sub(self.reported_lines),
+        );
+        self.reported_lines = parser.lines_seen;
+        self.reported_unparsed = parser.unparsed;
+        self.last_report = Some(now);
+        Some(counts)
+    }
+
+    fn report(&mut self, parser: &FlowParser, force: bool) {
+        if let Some((unparsed, lines)) = self.take(parser, Instant::now(), force) {
+            log::warn!(target: "tm_macos::sampler", "nettop parsing rejected {unparsed} of {lines} source lines; traffic or application attribution may be incomplete");
+        }
+    }
+}
+
 pub struct NettopSampler {
     rx: Receiver<(Instant, SystemTime, Vec<FlowRow>)>,
     child: Child,
@@ -118,9 +152,11 @@ impl NettopSampler {
             .spawn(move || {
                 let reader = BufReader::new(source);
                 let mut parser = FlowParser::new();
+                let mut warnings = ParseWarnings::default();
                 for line in reader.lines() {
                     let Ok(line) = line else { break };
                     if let Some(rows) = parser.feed(&line) {
+                        warnings.report(&parser, false);
                         // 接收端没了（程序退出）就结束线程
                         // 在读线程记录帧到达时间，数据库阻塞后消费积压帧时
                         // 仍按原始间隔计算速率，不能按几毫秒的消费间隔计算。
@@ -130,6 +166,7 @@ impl NettopSampler {
                     }
                 }
                 // 进程退出后没有下一次表头来切帧，已读到的连接仍应交付。
+                warnings.report(&parser, true);
                 let rows = parser.flush();
                 if !rows.is_empty() {
                     let _ = tx.send((Instant::now(), SystemTime::now(), rows));
@@ -222,9 +259,8 @@ impl Sampler for NettopSampler {
             let cut = frame.saturating_sub(APP_IDLE_FRAMES);
             self.cum
                 .retain(|app, _| *self.last_seen.get(app).unwrap_or(&0) >= cut);
-            let keep = self.cum.keys().cloned().collect::<Vec<_>>();
-            self.last_seen.retain(|app, _| keep.contains(app));
-            self.synth.retain(|app, _| keep.contains(app));
+            self.last_seen.retain(|app, _| self.cum.contains_key(app));
+            self.synth.retain(|app, _| self.cum.contains_key(app));
         }
 
         // 每帧都下发全部应用：RateCalculator 的基线是按帧重建的，
@@ -324,6 +360,35 @@ impl NettopSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_warnings_report_the_first_failure_and_throttle_repeated_failures() {
+        let mut parser = FlowParser::new();
+        let mut warnings = ParseWarnings::default();
+        let now = Instant::now();
+        parser.feed("time,,interface,state,bytes_in,bytes_out,");
+        assert_eq!(warnings.take(&parser, now, false), None);
+        parser.feed("invalid");
+        assert_eq!(warnings.take(&parser, now, false), Some((1, 2)));
+        parser.feed("invalid");
+        assert_eq!(
+            warnings.take(&parser, now + Duration::from_secs(59), false),
+            None
+        );
+        assert_eq!(
+            warnings.take(&parser, now + Duration::from_secs(60), false),
+            Some((1, 1))
+        );
+        parser.feed("invalid");
+        assert_eq!(
+            warnings.take(&parser, now + Duration::from_secs(61), true),
+            Some((1, 1))
+        );
+        assert_eq!(
+            warnings.take(&parser, now + Duration::from_secs(62), true),
+            None
+        );
+    }
 
     #[test]
     fn snapshot_cutoff_rejects_both_lazy_and_cached_newer_pid_identities() {

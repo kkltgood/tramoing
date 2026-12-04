@@ -27,6 +27,10 @@ impl Badge {
         }
     }
 
+    pub fn rect(&self) -> Option<tm_windows::screen::Rect> {
+        self.native.rect()
+    }
+
     pub fn show(&mut self, _ctx: &egui::Context, state: Option<BadgeState>) {
         let result = self.native.update(state.map(|s| Content {
             speed: s.speed.map(|(rx, tx)| Speed {

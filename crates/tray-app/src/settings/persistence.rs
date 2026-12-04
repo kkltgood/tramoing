@@ -7,9 +7,12 @@ use std::time::{Duration, Instant};
 
 use super::Settings;
 
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+
 #[derive(Default)]
 pub(crate) struct SaveState {
     dirty: bool,
+    save_at: Option<Instant>,
     pending_read: Option<PendingRead>,
     retry_at: Option<Instant>,
     failures: u32,
@@ -99,10 +102,27 @@ impl SaveState {
     }
 
     pub fn request(&mut self, settings: &Settings) {
+        self.request_at(settings, Instant::now());
+    }
+
+    fn request_at(&mut self, settings: &Settings, now: Instant) {
         self.dirty = true;
+        self.save_at = Some(now + SAVE_DEBOUNCE);
         if let Some(pending) = &mut self.pending_read {
             pending.record(settings);
         }
+    }
+
+    pub fn next_flush_after(&self, now: Instant) -> Option<Duration> {
+        if !self.dirty && !self.awaiting_read() {
+            return None;
+        }
+        let due = if self.awaiting_read() {
+            self.retry_at
+        } else {
+            self.save_at.max(self.retry_at)
+        };
+        Some(due.unwrap_or(now).saturating_duration_since(now))
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -150,7 +170,7 @@ impl SaveState {
     }
 
     fn flush_with(&mut self, now: Instant, force: bool, save: impl FnOnce() -> io::Result<()>) {
-        if !self.dirty || (!force && self.retry_at.is_some_and(|at| now < at)) {
+        if !self.dirty || (!force && self.save_at.max(self.retry_at).is_some_and(|at| now < at)) {
             return;
         }
         match save() {
@@ -159,6 +179,7 @@ impl SaveState {
                     log::info!(target: "tramoing::settings", "设置保存已恢复");
                 }
                 self.dirty = false;
+                self.save_at = None;
                 self.retry_at = None;
                 self.failures = 0;
             }
@@ -188,6 +209,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rapid_edits_save_only_the_final_value_after_the_quiet_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let mut settings = Settings::default();
+        let mut state = SaveState::default();
+        let start = Instant::now();
+        for (offset, limit) in [(0, 5), (100, 10), (200, 20)] {
+            let now = start + Duration::from_millis(offset);
+            settings.max_apps = limit;
+            state.request_at(&settings, now);
+            state.flush_to(&path, &mut settings, now, false);
+            assert!(!path.exists());
+        }
+        let last = start + Duration::from_millis(200);
+        assert_eq!(state.next_flush_after(last), Some(SAVE_DEBOUNCE));
+        state.flush_to(&path, &mut settings, last + SAVE_DEBOUNCE, false);
+        assert_eq!(Settings::read_from(&path).unwrap().max_apps, 20);
+        assert_eq!(state.next_flush_after(last + SAVE_DEBOUNCE), None);
+        settings.max_apps = 5;
+        state.request_at(&settings, last + SAVE_DEBOUNCE);
+        state.flush_to(&path, &mut settings, last + SAVE_DEBOUNCE, true);
+        assert_eq!(Settings::read_from(&path).unwrap().max_apps, 5);
+    }
+
+    #[test]
     fn read_failure_protects_original_settings_and_merges_edits_after_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.conf");
@@ -205,7 +251,7 @@ mod tests {
         settings.alert_mb = 0;
         settings.toggle_pin("remove me");
         state.request(&settings);
-        let now = Instant::now();
+        let now = Instant::now() + SAVE_DEBOUNCE;
         assert!(!state.flush_to(&path, &mut settings, now, true));
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
         std::fs::remove_file(&path).unwrap();
@@ -244,7 +290,7 @@ mod tests {
             assert_eq!(state.retention_days(&settings), Some(30));
             settings.retention_days = 7;
             state.request(&settings);
-            assert!(!state.flush_to(&path, &mut settings, Instant::now(), false));
+            assert!(!state.flush_to(&path, &mut settings, Instant::now() + SAVE_DEBOUNCE, false));
             assert_eq!(state.retention_days(&settings), Some(7));
             assert_eq!(Settings::read_from(&path).unwrap(), settings);
         }
@@ -257,8 +303,8 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let mut settings = Settings::default();
         let mut state = SaveState::default();
-        let now = Instant::now();
         state.request(&settings);
+        let now = Instant::now() + SAVE_DEBOUNCE;
         state.flush_with(now, false, || {
             tm_store::files::atomic_write(&path, settings.serialize().as_bytes())
         });
@@ -308,8 +354,8 @@ mod tests {
     fn exit_flush_bypasses_backoff_but_only_clears_pending_on_success() {
         let settings = Settings::default();
         let mut state = SaveState::default();
-        let now = Instant::now();
         state.request(&settings);
+        let now = Instant::now() + SAVE_DEBOUNCE;
         state.flush_with(now, false, || Err(io::Error::other("locked")));
         state.flush_with(now, true, || Err(io::Error::other("still locked")));
         assert!(state.dirty);

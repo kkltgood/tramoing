@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    agent_config, http_url, log_line, parse_version, sha256_reader, Asset, Event, PLATFORM,
+    agent_config, http_url, log_line, parse_version, sha256_reader, update_url, Asset, Event,
+    PLATFORM,
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -314,7 +315,7 @@ fn run_with_agent(
     policy: TransferPolicy<'_, impl Fn(u32) -> Duration>,
 ) -> Result<Option<PathBuf>, String> {
     let canonical_version = parse_version(version)?.to_string();
-    let url = http_url(&asset.url)?;
+    let url = update_url(&asset.url)?;
     if !valid_sha256(&asset.sha256) {
         return Err("清单没有提供有效的 sha256，已跳过下载".into());
     }

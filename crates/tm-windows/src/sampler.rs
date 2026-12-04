@@ -30,6 +30,8 @@ pub struct WindowsSampler {
     source_clock: Option<(u64, Instant)>,
     last_source_us: Option<u64>,
     sampled_at: Option<Instant>,
+    last_rejected: u64,
+    warning: Option<String>,
 }
 
 impl WindowsSampler {
@@ -42,6 +44,8 @@ impl WindowsSampler {
             source_clock: None,
             last_source_us: None,
             sampled_at: None,
+            last_rejected: 0,
+            warning: None,
         })
     }
 
@@ -52,6 +56,8 @@ impl WindowsSampler {
         self.source_clock = None;
         self.last_source_us = None;
         self.sampled_at = None;
+        self.last_rejected = 0;
+        self.warning = None;
     }
 
     fn accept_frame(&mut self, frame: Frame, received_at: Instant) -> Option<Vec<ProcSample>> {
@@ -71,12 +77,23 @@ impl WindowsSampler {
         {
             self.reset_connection();
         }
+        self.warning = frame.health.and_then(|health| {
+            let rejected = health.rejected();
+            let changed = rejected > self.last_rejected;
+            self.last_rejected = rejected;
+            changed.then(|| {
+                format!(
+                    "网络采集不完整：ETW 事件版本不支持 {} 次、数据截断 {} 次、未知事件 {} 次，请检查采集助手日志",
+                    health.unsupported_versions, health.malformed_events, health.unknown_events
+                )
+            })
+        });
         self.last_seq = Some(frame.seq);
         self.session_id = frame.session_id;
         self.last_source_us = frame.sampled_at_us;
         self.sampled_at = if let Some(at) = frame.sampled_at_us {
             let (base, anchor) = *self.source_clock.get_or_insert((at, received_at));
-            anchor.checked_add(Duration::from_micros(at - base))
+            anchor.checked_add(Duration::from_micros(at.saturating_sub(base)))
         } else {
             // 旧格式没有源时钟；再次收到时间戳时从当前接收时间重新锚定。
             self.source_clock = None;
@@ -126,6 +143,10 @@ impl Sampler for WindowsSampler {
 
     fn connections(&mut self, app: &AppKey) -> Result<tm_core::ConnectionReport, SamplerError> {
         crate::connections::for_app(app)
+    }
+
+    fn warning(&self) -> Option<String> {
+        self.warning.clone()
     }
 
     fn sampled_at(&self) -> Option<Instant> {
@@ -183,6 +204,31 @@ mod tests {
         );
         frame.sampled_at_us = at_us;
         frame
+    }
+
+    #[test]
+    fn parsing_warning_keeps_valid_counters_and_clears_after_a_healthy_frame() {
+        let mut sampler = WindowsSampler::spawn().unwrap();
+        let now = Instant::now();
+        let mut bad = frame(1, Some(0), 120);
+        bad.health = Some(crate::proto::NetworkHealth {
+            unsupported_versions: 2,
+            malformed_events: 1,
+            unknown_events: 0,
+        });
+        let values = sampler.accept_frame(bad.clone(), now).unwrap();
+        assert_eq!(values[0].rx_total, 120);
+        assert!(sampler.warning().unwrap().contains("ETW"));
+        assert!(sampler.accept_frame(bad.clone(), now).is_none());
+        assert!(
+            sampler.warning().is_some(),
+            "duplicate frame must not clear the warning"
+        );
+        bad.seq = 2;
+        sampler
+            .accept_frame(bad, now + Duration::from_secs(1))
+            .unwrap();
+        assert!(sampler.warning().is_none());
     }
 
     #[test]

@@ -217,7 +217,7 @@ impl Prompt {
                             } else {
                                 lang.t("common.not_now")
                             };
-                            if prompt_button(ui, p, dismiss, button_width, false, !busy) {
+                            if prompt_button(ui, p, dismiss, button_width, false, true) {
                                 action = Action::Dismiss;
                             }
                         };
@@ -228,7 +228,7 @@ impl Prompt {
                         }
                     });
             });
-        if !busy && modal.should_close() {
+        if modal.should_close() {
             action = Action::Dismiss;
         }
         action
@@ -562,6 +562,71 @@ mod tests {
     }
 
     #[test]
+    fn escape_and_backdrop_dismiss_even_while_an_export_is_running() {
+        for busy in [false, true] {
+            for escape in [false, true] {
+                let ctx = egui::Context::default();
+                crate::theme::install_cjk(&ctx);
+                let prompt = Prompt::new(vec![ErrorNotice {
+                    target: "tramoing::sampler".into(),
+                    message: "offline".into(),
+                }]);
+                let frame = |events| {
+                    let mut action = Action::None;
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::new(408.0, 482.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            action = prompt.show(
+                                ctx,
+                                &crate::theme::palette(true),
+                                Lang::EN,
+                                busy,
+                                None,
+                            );
+                        },
+                    );
+                    action
+                };
+                assert_eq!(frame(vec![]), Action::None);
+                assert_eq!(frame(vec![]), Action::None);
+                if escape {
+                    assert_eq!(
+                        frame(vec![egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }]),
+                        Action::Dismiss
+                    );
+                } else {
+                    let pointer = |pressed| {
+                        vec![
+                            egui::Event::PointerMoved(egui::pos2(2.0, 2.0)),
+                            egui::Event::PointerButton {
+                                pos: egui::pos2(2.0, 2.0),
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]
+                    };
+                    assert_eq!(frame(pointer(true)), Action::None);
+                    assert_eq!(frame(pointer(false)), Action::Dismiss);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dialog_requires_consent_allows_retry_and_only_reveals_a_completed_report() {
         for size in [Vec2::new(408.0, 482.0), Vec2::new(280.0, 330.0)] {
             for (busy, result, label, expected) in [
@@ -580,7 +645,7 @@ mod tests {
                     Action::Reveal,
                 ),
                 (true, None, "Export logs", Action::None),
-                (true, None, "Not now", Action::None),
+                (true, None, "Not now", Action::Dismiss),
             ] {
                 let ctx = egui::Context::default();
                 crate::theme::install_cjk(&ctx);

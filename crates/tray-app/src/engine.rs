@@ -180,6 +180,14 @@ struct SampleTimes {
     wall: SystemTime,
 }
 
+impl SampleTimes {
+    fn wall_at(&self, at: Instant) -> SystemTime {
+        self.wall
+            .checked_sub(self.observed.saturating_duration_since(at))
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
 /// 将源单调时间映射到本机日历时间，积压帧不能被记入消费时的分钟。
 /// Windows 跨进程锚点可能因首帧延迟暂时超前；限制窗口落点，但保留源间隔算速率。
 fn sample_times(
@@ -225,6 +233,8 @@ pub struct Snapshot {
     pub day_totals: Option<(u64, u64)>,
     pub day_error: Option<String>,
     pub error: Option<String>,
+    /// Partial-source diagnostics do not invalidate the successfully sampled rates.
+    pub warning: Option<String>,
     pub mock: bool,
     pub store_error: Option<String>,
 }
@@ -253,17 +263,21 @@ impl Engine {
     }
 
     pub fn try_recv(&self) -> Result<Snapshot, mpsc::TryRecvError> {
-        self.latest.lock().unwrap().take().ok_or_else(|| {
-            if self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.is_finished())
-            {
-                mpsc::TryRecvError::Disconnected
-            } else {
-                mpsc::TryRecvError::Empty
-            }
-        })
+        self.latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or_else(|| {
+                if self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.is_finished())
+                {
+                    mpsc::TryRecvError::Disconnected
+                } else {
+                    mpsc::TryRecvError::Empty
+                }
+            })
     }
 }
 
@@ -357,7 +371,24 @@ fn recover_pending_until(
             continue;
         }
         if let Err(error) = recover_file(store, &path) {
-            // 一份损坏日志不能阻止其他日志恢复。保留原文件供排查。
+            // Quarantine malformed content once. Transient read/SQLite failures
+            // must remain retryable, and one damaged file must not hide healthy
+            // history totals indefinitely.
+            if error.corrupt {
+                match quarantine_recovery(&path) {
+                    Ok(quarantined) => {
+                        log::warn!(target: "tramoing::store", "恢复日志损坏，已隔离到 {}：{}", quarantined.display(), error.message);
+                        continue;
+                    }
+                    Err(quarantine_error) => {
+                        if errors.len() < 8 {
+                            errors
+                                .push(format!("{}：隔离失败：{quarantine_error}", path.display()));
+                        }
+                        continue;
+                    }
+                }
+            }
             if errors.len() < 8 {
                 errors.push(format!("{}：{}", path.display(), error.message));
             }
@@ -378,6 +409,7 @@ fn recover_pending_until(
 struct RecoveryError {
     message: String,
     database: bool,
+    corrupt: bool,
 }
 
 impl RecoveryError {
@@ -385,19 +417,53 @@ impl RecoveryError {
         Self {
             message: error.to_string(),
             database: false,
+            corrupt: false,
         }
     }
     fn database(error: impl std::fmt::Display) -> Self {
         Self {
             message: error.to_string(),
             database: true,
+            corrupt: false,
+        }
+    }
+
+    fn corrupt(error: impl std::fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            database: false,
+            corrupt: true,
         }
     }
 }
 
+fn quarantine_recovery(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    // The storage worker exclusively owns recovery files. Keep every earlier
+    // quarantine, including when a repaired file is copied back for replay.
+    for index in 0u64.. {
+        let extension = if index == 0 {
+            "bad".to_owned()
+        } else {
+            format!("{index}.bad")
+        };
+        let destination = path.with_extension(extension);
+        if !destination.try_exists()? {
+            std::fs::rename(path, &destination)?;
+            return Ok(destination);
+        }
+    }
+    unreachable!()
+}
+
 fn recover_file(store: &mut Store, path: &std::path::Path) -> Result<(), RecoveryError> {
     let file = std::fs::File::open(path).map_err(RecoveryError::file)?;
-    let recovery: Recovery = serde_json::from_reader(file).map_err(RecoveryError::file)?;
+    let recovery: Recovery = serde_json::from_reader(file).map_err(|error| {
+        if error.is_io() {
+            RecoveryError::file(error)
+        } else {
+            RecoveryError::corrupt(error)
+        }
+    })?;
     // 先验证整份日志，异常时间戳不能让采样线程 panic 或写入负数分钟。
     for minute in &recovery.minutes {
         if minute.minute > i64::MAX as u64
@@ -405,7 +471,7 @@ fn recover_file(store: &mut Store, path: &std::path::Path) -> Result<(), Recover
                 .checked_add(Duration::from_secs(minute.minute))
                 .is_none()
         {
-            return Err(RecoveryError::file("恢复日志包含无效时间戳"));
+            return Err(RecoveryError::corrupt("恢复日志包含无效时间戳"));
         }
     }
     for RecoveryMinute { minute, apps } in recovery.minutes {
@@ -519,9 +585,12 @@ where
             let mut storage = storage(usage_worker);
             let mut last_sweep = Instant::now();
             let mut health = SamplerHealth::new(Instant::now());
+            let mut sample_warning = None;
             let mut retry_at = Instant::now();
             let mut backoff = 1u64;
             let mut trend = VecDeque::with_capacity(TREND_SAMPLES);
+            let mut windowed = WindowedRates::default();
+            let mut windows_refreshed = Instant::now() - Duration::from_secs(1);
 
             loop {
                 if stop_rx.try_recv().is_ok() {
@@ -561,11 +630,15 @@ where
                                 trend.clear();
                             }
                             health.recovered(received_at);
+                            sample_warning = s.warning();
                             backoff = 1;
                             rates = Some(calc.update(times.source, &samples));
                             let deltas = calc.take_deltas();
                             tracker.push_at(window_at, &deltas);
-                            storage.record(times.wall, &deltas);
+                            // Unknown gap bytes use the same conservative start
+                            // time as rolling windows, rather than a false spike
+                            // in the minute when the transport reconnects.
+                            storage.record(times.wall_at(window_at), &deltas);
                         }
                         Err(SamplerError::Timeout) => {
                             let restart = health.timed_out(Instant::now());
@@ -591,21 +664,27 @@ where
                 }
                 tracker.push_at(Instant::now(), &[]);
 
-                connection_worker.refresh(|app| {
-                    // Owner-PID tables are independent of the privileged traffic helper.
-                    #[cfg(windows)]
-                    if !mock {
-                        return tm_windows::connections::for_app(app).map_err(|e| e.to_string());
-                    }
-                    if let Some(message) = health.error() {
-                        return Err(message.to_owned());
-                    }
-                    sampler
-                        .as_mut()
-                        .ok_or_else(|| "采集器暂不可用".to_owned())?
-                        .connections(app)
-                        .map_err(|e| e.to_string())
-                });
+                // Windows enumerates OS owner-PID tables independently of the
+                // traffic helper; keep that potentially slow query off sampling.
+                #[cfg(windows)]
+                if !mock {
+                    connection_worker.refresh_async(|app| {
+                        tm_windows::connections::for_app(app).map_err(|e| e.to_string())
+                    });
+                }
+                let query_sampler = mock || !cfg!(windows);
+                if query_sampler {
+                    connection_worker.refresh(|app| {
+                        if let Some(message) = health.error() {
+                            return Err(message.to_owned());
+                        }
+                        sampler
+                            .as_mut()
+                            .ok_or_else(|| "采集器暂不可用".to_owned())?
+                            .connections(app)
+                            .map_err(|e| e.to_string())
+                    });
+                }
 
                 storage.tick();
                 let history = storage.status();
@@ -627,15 +706,22 @@ where
                     trend.push_back([total_rx, total_tx]);
                 }
                 let (session_rx, session_tx) = calc.session_total();
-                let snapshot = Snapshot {
-                    published_at: Some(Instant::now()),
-                    rates: rates.unwrap_or_else(|| calc.snapshot()),
-                    windowed: WindowedRates {
+                // During reconnect backoff we wake at 5 Hz. Expiration still
+                // advances once per second without sorting unchanged app lists
+                // on every retry wakeup.
+                if rates.is_some() || windows_refreshed.elapsed() >= Duration::from_secs(1) {
+                    windowed = WindowedRates {
                         min1: to_rates(tracker.rates(60)),
                         min5: to_rates(tracker.rates(300)),
                         hour1: to_rates(tracker.rates(3600)),
                         min10_bytes: tracker.bytes(600),
-                    },
+                    };
+                    windows_refreshed = Instant::now();
+                }
+                let snapshot = Snapshot {
+                    published_at: Some(Instant::now()),
+                    rates: rates.unwrap_or_else(|| calc.snapshot()),
+                    windowed: windowed.clone(),
                     total_rx,
                     total_tx,
                     trend: trend.iter().copied().collect(),
@@ -644,10 +730,11 @@ where
                     day_totals: history.totals,
                     day_error: history.totals_error,
                     error: health.error().map(str::to_owned),
+                    warning: sample_warning.clone(),
                     mock,
                     store_error: history.error,
                 };
-                *output.lock().unwrap() = Some(snapshot);
+                *output.lock().unwrap_or_else(|error| error.into_inner()) = Some(snapshot);
                 on_change();
             }
             // Release the collector before waiting for storage shutdown. The
@@ -774,7 +861,7 @@ mod tests {
                 let deltas = calc.take_deltas();
                 tracker.push_at(window_at, &deltas);
                 tracker.push_at(times.observed, &[]);
-                pending.add(times.wall, &deltas);
+                pending.add(times.wall_at(window_at), &deltas);
             }
             for seconds in [60, 300, 600] {
                 assert_eq!(tracker.bytes(seconds), vec![(app.clone(), 1024, 0)]);
@@ -784,7 +871,8 @@ mod tests {
                 vec![(app.clone(), transferred + 1024, 0)]
             );
             assert_eq!(calc.session_total(), (transferred + 1024, 0));
-            assert_eq!(pending.0[&720][&app], (transferred + 1024, 0));
+            assert_eq!(pending.0[&0][&app], (transferred, 0));
+            assert_eq!(pending.0[&720][&app], (1024, 0));
         }
     }
 
@@ -1139,16 +1227,58 @@ mod tests {
         let bytes = br#"{"id":"good","minutes":[{"minute":120,"apps":[["app",123,45]]}]}"#;
         std::fs::write(&valid, bytes).unwrap();
         let mut store = Store::open_memory().unwrap();
-        assert!(recover_pending_from(&mut store, dir.path()).is_err());
+        recover_pending_from(&mut store, dir.path()).unwrap();
         assert!(!valid.exists());
-        assert!(broken.exists());
-        assert!(invalid.exists());
+        assert!(!broken.exists());
+        assert!(!invalid.exists());
+        assert_eq!(
+            std::fs::read(broken.with_extension("bad")).unwrap(),
+            b"not json"
+        );
+        assert!(invalid.with_extension("bad").exists());
         assert_eq!(store.totals_between(0, 180).unwrap()[0].rx, 123);
         std::fs::write(&valid, bytes).unwrap();
-        assert!(recover_pending_from(&mut store, dir.path()).is_err());
+        recover_pending_from(&mut store, dir.path()).unwrap();
         let rows = store.totals_between(0, i64::MAX).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].rx, rows[0].tx), (123, 45));
+    }
+
+    #[test]
+    fn recovery_quarantine_preserves_previous_damage_and_retries_database_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.json");
+        std::fs::write(broken.with_extension("bad"), b"earlier damage").unwrap();
+        std::fs::write(&broken, b"new damage").unwrap();
+        let mut store = Store::open_memory().unwrap();
+        recover_pending_from(&mut store, dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read(broken.with_extension("bad")).unwrap(),
+            b"earlier damage"
+        );
+        assert_eq!(
+            std::fs::read(broken.with_extension("1.bad")).unwrap(),
+            b"new damage"
+        );
+
+        let database = dir.path().join("history.db");
+        drop(Store::open(&database).unwrap());
+        let mut read_only = Store::open_read_only(&database).unwrap();
+        let journal = dir.path().join("valid.json");
+        std::fs::write(
+            &journal,
+            br#"{"id":"retry","minutes":[{"minute":120,"apps":[["app",123,45]]}]}"#,
+        )
+        .unwrap();
+        assert!(recover_pending_from(&mut read_only, dir.path()).is_err());
+        assert!(
+            journal.exists(),
+            "valid data must not be quarantined on a transient database failure"
+        );
+        assert!(!journal.with_extension("bad").exists());
+        let mut writer = Store::open(&database).unwrap();
+        recover_pending_from(&mut writer, dir.path()).unwrap();
+        assert_eq!(writer.total_between(120, 180).unwrap(), (123, 45));
     }
     #[test]
     fn first_delta_survives_flush_and_keeps_original_minute() {

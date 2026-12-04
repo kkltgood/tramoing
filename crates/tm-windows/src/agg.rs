@@ -13,6 +13,7 @@
 //! 这个模块不碰任何 Windows API，所以能在 macOS 上直接跑单测。
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::proto::{Frame, ProcEntry, ENTRY_FIXED, FRAME_OVERHEAD, MAX_FRAME_BYTES, MAX_NAME};
 
@@ -81,6 +82,7 @@ impl Aggregator {
             procs,
             sampled_at_us: None,
             session_id: None,
+            health: None,
         }
     }
 
@@ -119,16 +121,21 @@ impl Aggregator {
 /// 合成 ID 在同一次助手运行里不复用，过期应用再次出现从零累计。
 #[derive(Default)]
 pub struct AppAccumulator {
-    apps: HashMap<String, (u32, Counter, u64)>,
+    apps: HashMap<String, (u32, Counter, Instant)>,
     next_id: u32,
     seq: u64,
 }
 
 impl AppAccumulator {
     pub fn update(&mut self, deltas: Frame) -> Frame {
-        self.seq += 1;
-        self.apps
-            .retain(|_, (_, _, seen)| self.seq.saturating_sub(*seen) <= 600);
+        self.update_at(deltas, Instant::now())
+    }
+
+    fn update_at(&mut self, deltas: Frame, now: Instant) -> Frame {
+        self.seq = self.seq.wrapping_add(1);
+        self.apps.retain(|_, (_, _, seen)| {
+            now.saturating_duration_since(*seen) <= Duration::from_secs(600)
+        });
         // Reserve one overflow row and use the v2 entry size even when this
         // batch can still be encoded as v1. Long paths never enlarge a frame
         // beyond the same bound enforced by both encoder and pipe receiver.
@@ -157,16 +164,17 @@ impl AppAccumulator {
                     bytes += ENTRY_FIXED + name.len();
                 }
                 self.next_id = self.next_id.wrapping_add(1);
-                (self.next_id, Counter::default(), self.seq)
+                (self.next_id, Counter::default(), now)
             });
             entry.1.rx = entry.1.rx.saturating_add(p.rx);
             entry.1.tx = entry.1.tx.saturating_add(p.tx);
-            entry.2 = self.seq;
+            entry.2 = now;
         }
         Frame {
             seq: self.seq,
             sampled_at_us: deltas.sampled_at_us,
             session_id: deltas.session_id,
+            health: deltas.health,
             procs: self
                 .apps
                 .iter()
@@ -230,11 +238,17 @@ mod tests {
             let mut deltas = Frame::new(batch, entries);
             deltas.sampled_at_us = Some(batch * 1_000_000);
             deltas.session_id = Some([42; 16]);
+            deltas.health = Some(crate::proto::NetworkHealth {
+                unsupported_versions: batch,
+                malformed_events: 1,
+                unknown_events: 2,
+            });
             let frame = apps.update(deltas);
             let encoded = frame.encode().unwrap();
             assert!(encoded.len() <= MAX_FRAME_BYTES);
             assert_eq!(Frame::decode(&encoded).unwrap(), frame);
             assert_eq!(frame.session_id, Some([42; 16]));
+            assert_eq!(frame.health.unwrap().rejected(), batch + 3);
             assert_eq!(frame.procs.iter().map(|p| p.rx).sum::<u64>(), expected);
             assert!(frame.procs.iter().any(|p| p.name == OVERFLOW_NAME));
             assert!(frame
@@ -259,9 +273,19 @@ mod tests {
             }],
         ));
         assert_eq!(first.procs.len(), 1);
+        let start = Instant::now();
         for seq in 0..601 {
-            apps.update(Frame::new(seq, Vec::new()));
+            let frame = apps.update_at(Frame::new(seq, Vec::new()), start);
+            assert_eq!(
+                frame.procs.len(),
+                1,
+                "fast ticks must not expire an active identity early"
+            );
         }
+        apps.update_at(
+            Frame::new(602, Vec::new()),
+            start + Duration::from_secs(601),
+        );
         let frame = apps.update(Frame::new(
             700,
             vec![ProcEntry {

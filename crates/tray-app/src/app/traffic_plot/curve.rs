@@ -1,13 +1,13 @@
 use eframe::egui::{pos2, Pos2};
 
 /// Interpolate a continuous run of equally spaced minute samples in screen space.
-pub(super) fn smooth_path(samples: Vec<Pos2>, pixels_per_point: f32) -> Vec<Pos2> {
+pub(super) fn smooth_path(samples: &[Pos2], pixels_per_point: f32) -> Vec<Pos2> {
     if samples.len() < 3 {
-        return samples;
+        return samples.to_vec();
     }
     let spacing_px = (samples[1].x - samples[0].x) * pixels_per_point;
     if spacing_px <= 1.0 {
-        return samples;
+        return samples.to_vec();
     }
     let mut path = Vec::with_capacity(samples.len());
     path.push(samples[0]);
@@ -64,7 +64,7 @@ mod tests {
             .enumerate()
             .map(|(i, y)| pos2(32.0 * i as f32, y))
             .collect();
-        let path = smooth_path(samples.clone(), 2.0);
+        let path = smooth_path(&samples, 2.0);
         let mut first = 0;
         for pair in samples.windows(2) {
             let count = path[first..].iter().position(|&p| p == pair[1]).unwrap();
@@ -93,10 +93,10 @@ mod tests {
     #[test]
     fn short_straight_and_subpixel_runs_need_no_extra_vertices() {
         let pair = vec![pos2(0.0, 3.0), pos2(24.0, 8.0)];
-        assert_eq!(smooth_path(pair.clone(), 2.0), pair);
+        assert_eq!(smooth_path(&pair, 2.0), pair);
         let straight = vec![pos2(0.0, 3.0), pos2(24.0, 6.0), pos2(48.0, 9.0)];
-        assert_eq!(smooth_path(straight.clone(), 2.0), straight);
+        assert_eq!(smooth_path(&straight, 2.0), straight);
         let dense_peak = vec![pos2(0.0, 3.0), pos2(0.4, 64.0), pos2(0.8, 0.0)];
-        assert_eq!(smooth_path(dense_peak.clone(), 2.0), dense_peak);
+        assert_eq!(smooth_path(&dense_peak, 2.0), dense_peak);
     }
 }

@@ -586,7 +586,7 @@ impl Updater {
         let Some(asset) = available.asset.clone() else {
             return;
         };
-        if http_url(&asset.url).is_err() {
+        if update_url(&asset.url).is_err() {
             return;
         }
         let Some(pct) = download::saved_progress(&asset, &available.version, &root) else {
@@ -927,7 +927,7 @@ fn available_update(
         asset: m
             .platforms
             .get(platform)
-            .filter(|asset| download::valid_sha256(&asset.sha256) && http_url(&asset.url).is_ok())
+            .filter(|asset| download::valid_sha256(&asset.sha256) && update_url(&asset.url).is_ok())
             .cloned(),
         homepage: if http_url(&m.homepage).is_ok() {
             m.homepage
@@ -945,7 +945,32 @@ fn http_url(raw: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
-fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+/// Download URLs require transport authentication. Local HTTP fixtures are only
+/// available in unit-test builds, never in debug or release application builds.
+fn update_url(raw: &str) -> Result<url::Url, String> {
+    let url = http_url(raw)?;
+    #[cfg(test)]
+    if url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            host.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        })
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
+        return Ok(url);
+    }
+    secure_update_url(url)
+}
+
+fn secure_update_url(url: url::Url) -> Result<url::Url, String> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err("更新地址必须使用无凭据的 HTTPS".into());
+    }
+    Ok(url)
+}
+
+fn production_agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     // native-tls + 系统证书库：企业环境里自签的根证书也能认，
     // 不用把根证书列表打进二进制。
     let tls = ureq::tls::TlsConfig::builder()
@@ -955,10 +980,19 @@ fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .user_agent(concat!("Tramoing/", env!("CARGO_PKG_VERSION")))
         .tls_config(tls)
+        // Applies to every redirect as well as the initial manifest/installer URL.
+        .https_only(true)
+}
+
+fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    let config = production_agent_config();
+    #[cfg(test)]
+    let config = config.https_only(false);
+    config
 }
 
 fn fetch_manifest(source: &str) -> Result<Manifest, String> {
-    let url = http_url(source)?;
+    let url = update_url(source)?;
     let client: ureq::Agent = agent_config()
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
@@ -1823,6 +1857,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(update.version, "1.10.0");
+    }
+
+    #[test]
+    fn update_transport_rejects_insecure_urls_and_requires_https_client() {
+        for input in [
+            "http://example.com/latest.json",
+            "http://127.0.0.1:8000/latest.json",
+            "https://user:secret@example.com/setup.exe",
+        ] {
+            assert!(
+                secure_update_url(url::Url::parse(input).unwrap()).is_err(),
+                "{input}"
+            );
+        }
+        assert!(update_url("http://example.com/setup.exe").is_err());
+        assert!(update_url("https://example.com/setup.exe").is_ok());
+        let client: ureq::Agent = production_agent_config().build().into();
+        assert!(client.config().https_only());
+        assert!(matches!(
+            client.get("http://127.0.0.1:1/latest.json").call(),
+            Err(ureq::Error::RequireHttpsOnly(_))
+        ));
+        let mut manifest = manifest("999.0.0");
+        manifest.platforms.insert(
+            PLATFORM.into(),
+            Asset {
+                url: "http://example.com/setup.exe".into(),
+                sha256: "a".repeat(64),
+                size: 12,
+            },
+        );
+        assert!(available_update(manifest, CURRENT, PLATFORM)
+            .unwrap()
+            .unwrap()
+            .asset
+            .is_none());
     }
 
     #[test]

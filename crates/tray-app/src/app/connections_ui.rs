@@ -81,7 +81,7 @@ impl App {
             &response,
             header,
             &app,
-            details.as_ref(),
+            details.as_deref(),
             restriction,
             p,
             lang,
@@ -91,8 +91,38 @@ impl App {
         let error = self.latest.as_ref().and_then(|s| s.error.as_deref());
         #[cfg(windows)]
         let error = None;
-        details_body(ui, &app, details.as_ref(), error, p, lang);
+        details_body(ui, &app, details.as_deref(), error, p, lang);
     }
+}
+
+fn cached_groups(
+    ui: &egui::Ui,
+    app: &AppKey,
+    details: &Details,
+    rows: &[Connection],
+) -> Arc<Vec<Group>> {
+    // Keep only the displayed snapshot and compare contents as well: diagnostic
+    // previews or a producer may revise records without advancing its timestamp.
+    type Cache = (AppKey, Instant, Arc<[Connection]>, Arc<Vec<Group>>);
+    let id = ui.id().with("connection-group-cache");
+    ui.ctx().data_mut(|data| {
+        if let Some((key, at, cached_rows, groups)) = data.get_temp::<Cache>(id) {
+            if key == *app && at == details.updated_at && cached_rows.as_ref() == rows {
+                return groups;
+            }
+        }
+        let groups = Arc::new(groups::collect(rows));
+        data.insert_temp(
+            id,
+            (
+                app.clone(),
+                details.updated_at,
+                Arc::<[Connection]>::from(rows),
+                groups.clone(),
+            ),
+        );
+        groups
+    })
 }
 
 fn paint_info(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
@@ -135,7 +165,7 @@ fn details_body(
             return;
         }
     };
-    let groups = groups::collect(&report.connections);
+    let groups = cached_groups(ui, app, details, &report.connections);
     let incomplete = report.warning.is_some() || report.unverified_processes > 0;
     let (overview, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::hover());
@@ -267,7 +297,7 @@ fn details_body(
                 );
             }
             let mut previous = None;
-            for group in &groups {
+            for group in groups.iter() {
                 if previous != Some(group.kind) {
                     if previous.is_some() {
                         ui.add_space(8.0);
@@ -355,7 +385,7 @@ fn collection_error(ui: &mut egui::Ui, error: &str, p: &Palette, lang: Lang) {
     ui.add(egui::Label::new(RichText::new(error).size(11.0).color(p.subtext)).wrap());
 }
 
-fn group_row(ui: &mut egui::Ui, group: &Group<'_>, state: &mut DetailsUi, p: &Palette, lang: Lang) {
+fn group_row(ui: &mut egui::Ui, group: &Group, state: &mut DetailsUi, p: &Palette, lang: Lang) {
     let id = group.id();
     let open = state.expanded == Some(id);
     let (rect, response) =
@@ -415,7 +445,7 @@ fn group_row(ui: &mut egui::Ui, group: &Group<'_>, state: &mut DetailsUi, p: &Pa
         rect.min + egui::vec2(INSET, 8.0),
         egui::pos2(toggle.left() - 10.0, rect.top() + 32.0),
     );
-    endpoint_title(ui, title_rect, group.endpoint, p);
+    endpoint_title(ui, title_rect, &group.endpoint, p);
     ui.painter().rect(
         toggle,
         6.0,
@@ -515,13 +545,7 @@ fn group_row(ui: &mut egui::Ui, group: &Group<'_>, state: &mut DetailsUi, p: &Pa
         .data_mut(|data| data.insert_temp(animation_id, full_height));
 }
 
-fn group_body(
-    ui: &mut egui::Ui,
-    group: &Group<'_>,
-    state: &mut DetailsUi,
-    p: &Palette,
-    lang: Lang,
-) {
+fn group_body(ui: &mut egui::Ui, group: &Group, state: &mut DetailsUi, p: &Palette, lang: Lang) {
     let id = group.id();
     ui.add_space(1.0);
     egui::Frame::new()
@@ -606,7 +630,7 @@ impl Columns {
     }
 }
 
-fn record_table(ui: &mut egui::Ui, group: &Group<'_>, p: &Palette, lang: Lang) {
+fn record_table(ui: &mut egui::Ui, group: &Group, p: &Palette, lang: Lang) {
     let columns = Columns::new(ui.cursor().left(), ui.available_width());
     let (header, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 23.0), egui::Sense::hover());

@@ -12,6 +12,7 @@
 //!        name:[u8; name_len]（UTF-8，完整可执行文件路径，不截断）
 //! 可选帧尾 `TMT1:[u8;4] sampled_at_us:u64`：助手单调时钟上的采集时间。
 //! 后接可选 `TMS1:[u8;4] session_id:[u8;16]`：累计计数器会话，助手重启时改变。
+//! 后接可选 `TMH1:[u8;4] unsupported_versions:u64 malformed_events:u64 unknown_events:u64`：累计解析失败数。
 //! ```
 //! 短路径保持 v1 编码；出现超过 512 字节的路径时使用 v2。新版读取 v1/v2，
 //! 旧界面不支持 v2，必须与助手一起升级。全帧限制 4 MiB，聚合器提前控制容量。
@@ -35,9 +36,25 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const HEADER_LEN: usize = 16;
 const ENTRY_FIXED_V1: usize = 22;
 pub(crate) const ENTRY_FIXED: usize = 24;
-pub(crate) const FRAME_OVERHEAD: usize = HEADER_LEN + 12 + 20;
+pub(crate) const FRAME_OVERHEAD: usize = HEADER_LEN + 12 + 20 + 28;
 const TIME_TAG: &[u8; 4] = b"TMT1";
 const SESSION_TAG: &[u8; 4] = b"TMS1";
+const HEALTH_TAG: &[u8; 4] = b"TMH1";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkHealth {
+    pub unsupported_versions: u64,
+    pub malformed_events: u64,
+    pub unknown_events: u64,
+}
+
+impl NetworkHealth {
+    pub fn rejected(self) -> u64 {
+        self.unsupported_versions
+            .saturating_add(self.malformed_events)
+            .saturating_add(self.unknown_events)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcEntry {
@@ -59,6 +76,7 @@ pub struct Frame {
     pub sampled_at_us: Option<u64>,
     /// Same for every cumulative frame from one helper run, including reconnects.
     pub session_id: Option<[u8; 16]>,
+    pub health: Option<NetworkHealth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +113,7 @@ impl Frame {
             procs,
             sampled_at_us: None,
             session_id: None,
+            health: None,
         }
     }
 
@@ -114,8 +133,10 @@ impl Frame {
         } else {
             ENTRY_FIXED
         };
-        let mut encoded_len =
-            HEADER_LEN + self.sampled_at_us.map_or(0, |_| 12) + self.session_id.map_or(0, |_| 20);
+        let mut encoded_len = HEADER_LEN
+            + self.sampled_at_us.map_or(0, |_| 12)
+            + self.session_id.map_or(0, |_| 20)
+            + self.health.map_or(0, |_| 28);
         for entry in &self.procs {
             if entry.name.len() > MAX_NAME {
                 return Err(ProtoError::NameTooLong(entry.name.len()));
@@ -150,6 +171,12 @@ impl Frame {
         if let Some(id) = self.session_id {
             out.extend_from_slice(SESSION_TAG);
             out.extend_from_slice(&id);
+        }
+        if let Some(health) = self.health {
+            out.extend_from_slice(HEALTH_TAG);
+            out.extend_from_slice(&health.unsupported_versions.to_le_bytes());
+            out.extend_from_slice(&health.malformed_events.to_le_bytes());
+            out.extend_from_slice(&health.unknown_events.to_le_bytes());
         }
         Ok(())
     }
@@ -212,11 +239,22 @@ impl Frame {
         } else {
             None
         };
+        let health = if buf[cur.pos..].starts_with(HEALTH_TAG) {
+            cur.bytes(HEALTH_TAG.len())?;
+            Some(NetworkHealth {
+                unsupported_versions: cur.u64()?,
+                malformed_events: cur.u64()?,
+                unknown_events: cur.u64()?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             seq,
             procs,
             sampled_at_us,
             session_id,
+            health,
         })
     }
 }
@@ -344,6 +382,31 @@ mod tests {
                     Frame::decode(&encoded[..encoded.len() - 1]),
                     Err(ProtoError::Truncated { .. })
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn health_extension_is_optional_and_preserves_existing_prefixes() {
+        for timestamp in [None, Some(42)] {
+            for session in [None, Some([3; 16])] {
+                let mut frame = sample();
+                frame.sampled_at_us = timestamp;
+                frame.session_id = session;
+                let prefix = frame.encode().unwrap();
+                frame.health = Some(NetworkHealth {
+                    unsupported_versions: 5,
+                    malformed_events: 2,
+                    unknown_events: 0,
+                });
+                let encoded = frame.encode().unwrap();
+                assert_eq!(&encoded[..prefix.len()], prefix.as_slice());
+                assert_eq!(Frame::decode(&encoded).unwrap(), frame);
+                assert!(matches!(
+                    Frame::decode(&encoded[..encoded.len() - 1]),
+                    Err(ProtoError::Truncated { .. })
+                ));
+                assert_eq!(Frame::decode(&prefix).unwrap().health, None);
             }
         }
     }
@@ -519,6 +582,7 @@ mod tests {
         let mut frame = Frame::new(1, entries);
         frame.sampled_at_us = Some(123);
         frame.session_id = Some([7; 16]);
+        frame.health = Some(NetworkHealth::default());
         let encoded = frame.encode().unwrap();
         assert_eq!(encoded.len(), MAX_FRAME_BYTES);
         assert_eq!(Frame::decode(&encoded).unwrap(), frame);

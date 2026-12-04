@@ -5,6 +5,7 @@ use crate::engine::{UsageRange, USAGE_MINUTE_SECS};
 use crate::settings::local_time;
 use crate::theme::{Lang, Palette};
 
+mod cache;
 mod curve;
 mod viewport;
 pub(super) use viewport::Viewport;
@@ -96,17 +97,7 @@ pub(super) fn show(
     let visible = viewport.bounds(from);
     let window = viewport.window(from);
     let span = window.end - window.start;
-    let peak = lines
-        .iter()
-        .flat_map(|line| {
-            line.buckets[visible.clone()]
-                .iter()
-                .flatten()
-                .map(move |point| line.traffic.bytes(*point))
-        })
-        .max()
-        .unwrap_or(0);
-    let ceiling = axis_ceiling(peak);
+    let ceiling = viewport.cache.ceiling(from, range, visible.clone(), lines);
     let painter = ui.painter();
     let font = FontId::proportional(10.0);
     let labels = [ceiling, ceiling / 2, 0]
@@ -200,47 +191,17 @@ pub(super) fn show(
     }
 
     // 每个点在对应时段的中点，空白段仍然占用实际经过的时间。
-    let position = |index: usize, bytes: u64| {
-        egui::pos2(
-            egui::lerp(
-                plot.x_range(),
-                ((index as f64 + 0.5 - window.start) / span) as f32,
-            ),
-            plot.bottom() - plot.height() * (bytes as f64 / ceiling as f64) as f32,
-        )
-    };
+    let position = |index: usize, bytes: u64| point_position(plot, &window, ceiling, index, bytes);
     // Fractional edge minutes can extend beyond the visible window.
     let curve_painter =
         painter.with_clip_rect(Rect::from_x_y_ranges(plot.x_range(), rect.y_range()));
-    for line in lines {
-        let mut offset = visible.start;
-        let dashed = line.traffic == Traffic::Upload;
-        let stroke = Stroke::new(if dashed { 1.6_f32 } else { 2.0_f32 }, line.color);
-        for run in
-            line.buckets[visible.clone()].chunk_by(|left, right| left.is_some() == right.is_some())
-        {
-            if let Some(first) = run[0] {
-                if run.len() == 1 {
-                    let point = position(offset, line.traffic.bytes(first));
-                    curve_painter.circle_filled(point, if dashed { 1.9 } else { 2.6 }, line.color);
-                } else {
-                    let samples = run
-                        .iter()
-                        .flatten()
-                        .enumerate()
-                        .map(|(i, &pair)| position(offset + i, line.traffic.bytes(pair)))
-                        .collect();
-                    let path = curve::smooth_path(samples, painter.ctx().pixels_per_point());
-                    if dashed {
-                        curve_painter.extend(Shape::dashed_line(&path, stroke, 4.5, 2.5));
-                    } else {
-                        curve_painter.add(Shape::line(path, stroke));
-                    }
-                }
-            }
-            offset += run.len();
-        }
-    }
+    curve_painter.extend(
+        viewport
+            .cache
+            .shapes(plot, window.clone(), painter.ctx().pixels_per_point())
+            .iter()
+            .cloned(),
+    );
 
     let Some(pointer) = response
         .hover_pos()
@@ -345,6 +306,22 @@ pub(super) fn show(
         painter.galley(pos, line, p.text);
         pos.y += line_height;
     }
+}
+
+fn point_position(
+    plot: Rect,
+    window: &std::ops::Range<f64>,
+    ceiling: u64,
+    index: usize,
+    bytes: u64,
+) -> egui::Pos2 {
+    egui::pos2(
+        egui::lerp(
+            plot.x_range(),
+            ((index as f64 + 0.5 - window.start) / (window.end - window.start)) as f32,
+        ),
+        plot.bottom() - plot.height() * (bytes as f64 / ceiling as f64) as f32,
+    )
 }
 
 // Round up on a binary scale so ticks near whole KB/MB values stay readable.

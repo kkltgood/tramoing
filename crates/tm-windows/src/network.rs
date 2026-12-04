@@ -17,36 +17,56 @@ pub struct NetworkEvent {
 
 /// 只接受 manifest 中已知布局的 Send/Receive。未知事件、截断数据和回环都跳过。
 pub fn decode_event(id: u16, version: u8, data: &[u8]) -> Option<NetworkEvent> {
-    if version != 0 {
-        return None;
-    }
+    decode_event_checked(id, version, data).ok().flatten()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    UnsupportedVersion,
+    UnknownEvent,
+    Truncated,
+}
+
+/// Non-traffic and loopback events are expected exclusions; an unsupported
+/// Send/Receive layout or truncated payload instead indicates unhealthy sampling.
+pub fn decode_event_checked(
+    id: u16,
+    version: u8,
+    data: &[u8],
+) -> Result<Option<NetworkEvent>, DecodeError> {
     let (dir, ipv6) = match id {
         10 | 42 => (Dir::Tx, false),
         11 | 43 => (Dir::Rx, false),
         26 | 58 => (Dir::Tx, true),
         27 | 59 => (Dir::Rx, true),
-        _ => return None,
+        // Connection lifecycle, retransmit, copy and UDP failure notifications
+        // do not represent additional network bytes.
+        12..=18 | 28..=34 | 49 => return Ok(None),
+        _ => return Err(DecodeError::UnknownEvent),
     };
+    if version != 0 {
+        return Err(DecodeError::UnsupportedVersion);
+    }
     let loopback = if ipv6 {
         // 8 字节 PID/size + 两个 16 字节地址 + 两个端口。
-        let prefix = data.get(..44)?;
-        let dest = Ipv6Addr::from(<[u8; 16]>::try_from(&prefix[8..24]).ok()?);
-        let source = Ipv6Addr::from(<[u8; 16]>::try_from(&prefix[24..40]).ok()?);
+        let prefix = data.get(..44).ok_or(DecodeError::Truncated)?;
+        let dest = Ipv6Addr::from(<[u8; 16]>::try_from(&prefix[8..24]).unwrap());
+        let source = Ipv6Addr::from(<[u8; 16]>::try_from(&prefix[24..40]).unwrap());
         ipv6_loopback(dest) || ipv6_loopback(source)
     } else {
-        let prefix = data.get(..20)?;
+        let prefix = data.get(..20).ok_or(DecodeError::Truncated)?;
         let dest = Ipv4Addr::new(prefix[8], prefix[9], prefix[10], prefix[11]);
         let source = Ipv4Addr::new(prefix[12], prefix[13], prefix[14], prefix[15]);
         dest.is_loopback() || source.is_loopback()
     };
     if loopback {
-        return None;
+        return Ok(None);
     }
-    Some(NetworkEvent {
-        pid: u32::from_le_bytes(data[..4].try_into().ok()?),
+    Ok(Some(NetworkEvent {
+        pid: u32::from_le_bytes(data[..4].try_into().unwrap()),
         dir,
-        bytes: u32::from_le_bytes(data[4..8].try_into().ok()?) as u64,
-    })
+        bytes: u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64,
+    }))
 }
 
 fn ipv6_loopback(ip: Ipv6Addr) -> bool {
@@ -74,6 +94,25 @@ mod tests {
         // Send 事件还有 start/end time、seqnum、connid；解析只使用共同前缀。
         out.extend_from_slice(&[0; 16]);
         out
+    }
+
+    #[test]
+    fn bad_traffic_layouts_are_distinct_from_expected_exclusions() {
+        assert_eq!(
+            decode_event_checked(10, 1, &[]),
+            Err(DecodeError::UnsupportedVersion)
+        );
+        assert_eq!(
+            decode_event_checked(10, 0, &[]),
+            Err(DecodeError::Truncated)
+        );
+        assert_eq!(decode_event_checked(12, 1, &[]), Ok(None));
+        assert_eq!(
+            decode_event_checked(999, 0, &[]),
+            Err(DecodeError::UnknownEvent)
+        );
+        let loopback = payload(1, 100, "127.0.0.1", "127.0.0.1");
+        assert_eq!(decode_event_checked(10, 0, &loopback), Ok(None));
     }
 
     #[test]

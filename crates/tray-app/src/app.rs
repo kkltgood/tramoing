@@ -1,6 +1,7 @@
 //! 托盘弹窗主体：状态栏图标 + 无边框弹出面板。
 
 mod connections_ui;
+mod error_prompt;
 mod export_ui;
 #[cfg(windows)]
 mod game_overlay_ui;
@@ -316,6 +317,8 @@ pub struct App {
     /// 用户设置（`settings.conf`）
     settings: Settings,
     settings_save: crate::settings::persistence::SaveState,
+    #[cfg(any(target_os = "macos", windows))]
+    performance_reading: Option<crate::performance::Reading>,
     #[cfg(windows)]
     network_access: crate::network_access::NetworkAccess,
     #[cfg(windows)]
@@ -341,7 +344,7 @@ pub struct App {
     export_job: Option<crate::export::ExportJob<Result<ExportedHistory, String>>>,
     diagnostics_job: Option<crate::export::ExportJob<Result<std::path::PathBuf, String>>>,
     diagnostics_result: Option<Result<std::path::PathBuf, String>>,
-    error_prompt: Option<crate::error_dialog::Prompt>,
+    error_prompt: error_prompt::State,
     update_prompt: Option<update_ui::UpdatePrompt>,
     /// 更新检测。网络动作全在后台线程，这里只是把事件攒成可画的状态。
     update: crate::update::Updater,
@@ -549,6 +552,8 @@ impl App {
             tray_build_at: Instant::now(),
             icons,
             settings_save,
+            #[cfg(any(target_os = "macos", windows))]
+            performance_reading: None,
             launch_at_login: autostart::is_enabled(),
             view: if std::env::var("TM_VIEW")
                 .map(|v| v == "settings")
@@ -581,7 +586,7 @@ impl App {
             export_job: None,
             diagnostics_job: None,
             diagnostics_result: None,
-            error_prompt: None,
+            error_prompt: error_prompt::State::default(),
             update_prompt: None,
             update: {
                 let wake = ctx.clone();
@@ -691,12 +696,13 @@ impl App {
                         | "error-prompt-busy"
                         | "error-prompt-failed",
                     ) => {
-                        app.error_prompt = Some(crate::error_dialog::Prompt::new(vec![
-                            tm_diagnostics::ErrorNotice {
+                        app.error_prompt.receive(
+                            vec![tm_diagnostics::ErrorNotice {
                                 target: "tramoing::sampler".into(),
                                 message: "采集持续中断，自动重连尚未恢复，请检查采集助手".into(),
-                            },
-                        ]));
+                            }],
+                            true,
+                        );
                         app.diagnostics_result = crate::ui_capture::diagnostics_result(lang);
                     }
                     Ok("update-ready") => {
@@ -763,7 +769,7 @@ impl App {
         if !self.update.can_check() {
             return;
         }
-        // 先落盘再发请求：查的过程中进程被关掉，下次启动不该立刻再来一次。
+        // Record the attempt immediately; the shared debounce persists it with other edits.
         self.settings.last_check = unix_now();
         self.settings.last_check_result = crate::settings::UpdateCheckResult::Pending;
         self.save_settings();
@@ -894,7 +900,7 @@ impl App {
     }
 
     pub fn close(&mut self, ctx: &egui::Context) {
-        if self.error_prompt.is_some() || self.has_update_prompt() {
+        if self.has_update_prompt() {
             return;
         }
         #[cfg(windows)]
@@ -907,6 +913,8 @@ impl App {
         ) {
             return;
         }
+        self.error_prompt.dismiss();
+        self.show_on_start = false;
         #[cfg(windows)]
         self.network_panel.close();
         self.park_window(ctx);
@@ -986,23 +994,30 @@ impl App {
     fn network_tooltip(&self) -> String {
         match &self.latest {
             Some(s) if s.error.is_some() => s.error.clone().unwrap_or_default(),
-            Some(s) => format!(
-                "↓ {}    ↑ {}",
-                format_speed(s.total_rx),
-                format_speed(s.total_tx)
-            ),
+            Some(s) => {
+                let mut tip = format!(
+                    "↓ {}    ↑ {}",
+                    format_speed(s.total_rx),
+                    format_speed(s.total_tx)
+                );
+                if let Some(warning) = &s.warning {
+                    tip.push('\n');
+                    tip.push_str(warning);
+                }
+                tip
+            }
             None => "Tramoing".to_owned(),
         }
     }
 
     /// 图标只承载图像和悬停提示，网速使用独立的原生状态项。
-    fn sync_tray_icon(&mut self) {
+    fn sync_tray_icon(&mut self, network_tip: &str) {
         let Some(tray) = &self.tray else { return };
-        let tip = self.network_tooltip();
+        let tip = std::borrow::Cow::Borrowed(network_tip);
         #[cfg(windows)]
         let tip = if self.settings.performance_enabled {
-            let reading = self.performance.reading();
-            format!(
+            let reading = &self.performance_reading;
+            std::borrow::Cow::Owned(format!(
                 "{tip}\nCPU {}    GPU {}{}",
                 crate::performance::menu_reading(
                     reading.as_ref().and_then(|r| r.cpu),
@@ -1019,16 +1034,16 @@ impl App {
                 } else {
                     ""
                 }
-            )
+            ))
         } else {
             tip
         };
         if tip != self.tray_tip {
             #[cfg(target_os = "macos")]
-            tray.set_tooltip(Some(tip.as_str()));
+            tray.set_tooltip(Some(tip.as_ref()));
             #[cfg(not(target_os = "macos"))]
-            let _ = tray.set_tooltip(Some(tip.as_str()));
-            self.tray_tip = tip;
+            let _ = tray.set_tooltip(Some(tip.as_ref()));
+            self.tray_tip = tip.into_owned();
         }
 
         #[cfg(target_os = "macos")]
@@ -1058,7 +1073,7 @@ impl App {
 
     /// 网速是独立的菜单栏项，关闭时保留句柄以便恢复其位置。
     #[cfg(target_os = "macos")]
-    fn sync_speed_tray(&mut self) {
+    fn sync_speed_tray(&mut self, network_tip: &str) {
         if !self.settings.tray_badge {
             if let Some(tray) = &self.speed_tray {
                 if tray.is_visible() {
@@ -1104,10 +1119,9 @@ impl App {
             });
             self.speed_title = key;
         }
-        let tip = self.network_tooltip();
-        if tip != self.speed_tip {
-            tray.set_tooltip(Some(&tip));
-            self.speed_tip = tip;
+        if network_tip != self.speed_tip {
+            tray.set_tooltip(Some(network_tip));
+            self.speed_tip = network_tip.to_owned();
         }
         if !tray.is_visible() {
             tray.set_visible(true);
@@ -1158,7 +1172,7 @@ impl App {
         let Some(tray) = &self.performance_tray else {
             return;
         };
-        let reading = self.performance.reading();
+        let reading = &self.performance_reading;
         let cpu = reading.as_ref().and_then(|r| r.cpu);
         let gpu = reading.as_ref().and_then(|r| r.gpu);
         let cpu_text = crate::performance::menu_reading(
@@ -1254,7 +1268,7 @@ impl App {
         }
 
         let state = if self.settings.tray_badge || self.settings.performance_enabled {
-            let reading = self.performance.reading();
+            let reading = &self.performance_reading;
             Some(BadgeState {
                 speed: self
                     .latest
@@ -1262,7 +1276,7 @@ impl App {
                     .filter(|_| self.settings.tray_badge)
                     .map(|s| (s.total_rx, s.total_tx)),
                 performance: self.settings.performance_enabled,
-                reading,
+                reading: reading.clone(),
                 temperatures: self.settings.performance_temperature,
                 light: self.taskbar_light,
                 colored: self.settings.tray_color,
@@ -1297,6 +1311,9 @@ impl App {
 
         let _ = ctx;
         let r = tray.rect()?;
+        if r.size.width == 0 || r.size.height == 0 {
+            return None;
+        }
         Some(IconRect {
             x: r.position.x as f32,
             y: r.position.y as f32,
@@ -1339,8 +1356,63 @@ impl App {
             }
             None
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            self.tray_icon_rect(ctx).or_else(|| {
+                self.badge.rect().map(|rect| IconRect {
+                    x: rect.x as f32,
+                    y: rect.y as f32,
+                    w: rect.w as f32,
+                    h: rect.h as f32,
+                })
+            })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         self.tray_icon_rect(ctx)
+    }
+
+    fn fallback_panel_anchor(&self, ctx: &egui::Context) -> IconRect {
+        let ppp = ctx.pixels_per_point().max(1.0);
+        #[cfg(windows)]
+        {
+            let work = tm_windows::screen::cursor_work_area()
+                .or_else(|| tm_windows::screen::work_area_at(0, 0))
+                .map(|rect| ScreenBox {
+                    x: rect.x as f32,
+                    y: rect.y as f32,
+                    w: rect.w as f32,
+                    h: rect.h as f32,
+                })
+                .unwrap_or_else(|| {
+                    let size = ctx
+                        .input(|i| i.viewport().monitor_size)
+                        .unwrap_or(egui::vec2(1440.0, 900.0))
+                        * ppp;
+                    ScreenBox {
+                        x: 0.0,
+                        y: 0.0,
+                        w: size.x,
+                        h: size.y,
+                    }
+                });
+            taskbar_fallback_anchor(work, ppp)
+        }
+        #[cfg(not(windows))]
+        {
+            let width = ctx
+                .input(|i| i.viewport().monitor_size)
+                .map_or(1440.0, |size| size.x);
+            let y = std::env::var("TM_PANEL_Y")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            IconRect {
+                x: (width - 90.0) * ppp,
+                y: y * ppp,
+                w: 40.0 * ppp,
+                h: 24.0 * ppp,
+            }
+        }
     }
 
     fn reveal_panel_for_prompt(&mut self, ctx: &egui::Context) {
@@ -1387,7 +1459,7 @@ impl eframe::App for App {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if self.traffic_history_visible()
-            && self.error_prompt.is_none()
+            && self.error_prompt.prompt.is_none()
             && !self.has_update_prompt()
         {
             self.traffic_viewport.capture_input(ctx, input);
@@ -1416,18 +1488,23 @@ impl eframe::App for App {
         self.drain_engine();
         #[cfg(any(target_os = "macos", windows))]
         self.performance.poll();
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.performance_reading = self.performance.reading();
+        }
         #[cfg(windows)]
         self.sync_game_overlay(ctx);
         #[cfg(windows)]
         if let Some(message) = self.network_access.tick(ctx, self.lang) {
             self.toast = Some((message, Instant::now()));
         }
+        let network_tip = self.network_tooltip();
         #[cfg(target_os = "macos")]
         {
-            self.sync_speed_tray();
+            self.sync_speed_tray(&network_tip);
             self.sync_performance_tray();
         }
-        self.sync_tray_icon();
+        self.sync_tray_icon(&network_tip);
         self.icons.poll();
         if let Some(job) = &self.export_job {
             let message = match job.try_result() {
@@ -1522,22 +1599,7 @@ impl eframe::App for App {
                 || !self.wait_for_tray_on_start
                 || self.started_at.elapsed() >= Duration::from_secs(3)
             {
-                let anchor = anchor.unwrap_or_else(|| {
-                    let ppp = ctx.pixels_per_point().max(1.0);
-                    let w = ctx
-                        .input(|i| i.viewport().monitor_size)
-                        .map_or(1440.0, |m| m.x);
-                    let y = std::env::var("TM_PANEL_Y")
-                        .ok()
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    IconRect {
-                        x: (w - 90.0) * ppp,
-                        y: y * ppp,
-                        w: 40.0 * ppp,
-                        h: 24.0 * ppp,
-                    }
-                });
+                let anchor = anchor.unwrap_or_else(|| self.fallback_panel_anchor(ctx));
                 self.open(ctx, anchor);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -1638,7 +1700,8 @@ impl eframe::App for App {
         // 失焦自动收起，模拟原生 popover。
         // 前提是这次展开**真的拿到过焦点**：Windows 的前台窗口规则可能让
         // SetForegroundWindow 失败，那种情况下焦点一直为 false，
-        // 按「失焦」处理会让面板刚打开就自己关掉。没焦点时改由再点一次图标收起。
+        // 按「失焦」处理会让面板刚打开就自己关掉。错误提示的显式关闭另行
+        // 收起其自动展开的面板，不依赖这次 Focus 请求是否成功。
         if self.visible {
             let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
             if focused {
@@ -1647,7 +1710,6 @@ impl eframe::App for App {
                 // `--show` 是给调试/截图用的：那种情况下窗口本来就不是用户点开的，
                 // 一失焦就收起会导致「刚起来就没了」，根本没法核对界面。
                 && !self.keep_open_on_blur
-                && self.error_prompt.is_none()
                 && !self.has_update_prompt()
                 && !matches!(self.update.phase, crate::update::Phase::Installing { .. } | crate::update::Phase::Restarting)
                 && self.shown_at.elapsed() > HIDE_DEBOUNCE
@@ -1662,7 +1724,7 @@ impl eframe::App for App {
             self.rx.usage_history(None);
         }
         // Draw first so a slider's final release position is included in this
-        // single save. Keyboard edits and ordinary toggles commit immediately.
+        // single save. All settings then share the same debounce and retry policy.
         #[cfg(windows)]
         self.flush_overlay_settings(ctx.input(|input| input.pointer.any_down()), !self.visible);
         // Keep retrying even when the panel is closed. During an overlay drag,
@@ -1677,6 +1739,12 @@ impl eframe::App for App {
                 .flush(&mut self.settings, Instant::now(), false)
         {
             self.apply_settings(ctx);
+        }
+        if let Some(delay) = self.settings_save.next_flush_after(Instant::now()) {
+            // An active slider will schedule its commit on release.
+            if !defer_settings {
+                ctx.request_repaint_after(delay);
+            }
         }
         self.rx.connections.select(
             (self.visible && self.view == View::Connections)
@@ -1812,54 +1880,6 @@ impl App {
         }
     }
 
-    fn poll_error_prompt(&mut self, ctx: &egui::Context) {
-        let errors = tm_diagnostics::take_errors();
-        if !errors.is_empty() {
-            if let Some(prompt) = &mut self.error_prompt {
-                prompt.append(errors);
-            } else {
-                if self.diagnostics_job.is_none() {
-                    self.diagnostics_result = None;
-                }
-                self.error_prompt = Some(crate::error_dialog::Prompt::new(errors));
-            }
-        }
-        if self.error_prompt.is_some() {
-            self.reveal_panel_for_prompt(ctx);
-        }
-    }
-
-    fn show_error_prompt(&mut self, ctx: &egui::Context, p: &Palette, lang: Lang) {
-        use crate::error_dialog::Action;
-        let Some(prompt) = &mut self.error_prompt else {
-            return;
-        };
-        prompt.observe_sampler(
-            self.latest
-                .as_ref()
-                .and_then(|snapshot| snapshot.published_at),
-            self.latest
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.error.is_none()),
-        );
-        let busy = self.diagnostics_job.is_some();
-        #[cfg(debug_assertions)]
-        let busy = busy || crate::ui_capture::diagnostics_busy();
-        match prompt.show(ctx, p, lang, busy, self.diagnostics_result.as_ref()) {
-            Action::None => {}
-            Action::Export => self.export_diagnostics(ctx),
-            Action::Dismiss => self.error_prompt = None,
-            Action::Reveal => {
-                if let Some(Ok(path)) = &self.diagnostics_result {
-                    if let Err(error) = crate::diagnostics::reveal(path) {
-                        log::error!(target: "tramoing::diagnostics", "打开报告位置失败：{error}");
-                        self.diagnostics_result = Some(Err(error));
-                    }
-                }
-            }
-        }
-    }
-
     /// 画一页。`dx` 是横向临时位移，`opacity` 是整页不透明度。
     ///
     /// 页面内容统一在这里裁到内边距以内：切页时文字滑到面板边缘会被切掉，
@@ -1949,12 +1969,17 @@ impl App {
         ui.add_space(18.0);
 
         // 时间窗口紧贴列表：它只决定列表按哪段时间排序，控件离内容越近越好。
-        self.list_header(ui, p, lang);
+        let mut rates = self.listed_rates();
+        let previous_window = self.window;
+        self.list_header(ui, p, lang, rates.len());
+        if self.window != previous_window {
+            rates = self.listed_rates();
+        }
         ui.add_space(10.0);
         // 提醒行有没有内容要在排版前就知道：它占一行高度，列表得先让出来。
         // 以前是无条件预留 22pt，结果没提醒时列表底下永远空一截。
         let alert = self.alert_text(lang);
-        self.list(ui, p, lang, reveal, alert.is_some());
+        self.list(ui, p, lang, reveal, alert.is_some(), rates);
         if let Some(text) = &alert {
             self.alert_line(ui, p, text);
         }
@@ -2344,8 +2369,9 @@ impl App {
         }
         let mut status = match &self.latest {
             Some(snapshot) => format!(
-                "sampler_error={}\nstore_error={}\nmock={}\n",
+                "sampler_error={}\nsampler_warning={}\nstore_error={}\nmock={}\n",
                 snapshot.error.as_deref().unwrap_or("none"),
+                snapshot.warning.as_deref().unwrap_or("none"),
                 snapshot.store_error.as_deref().unwrap_or("none"),
                 snapshot.mock
             ),
@@ -2358,11 +2384,11 @@ impl App {
             ctx.pixels_per_point(), viewport.native_pixels_per_point,
             ctx.content_rect().size(), viewport.inner_rect, viewport.outer_rect
         ));
-        if let Some(prompt) = &self.error_prompt {
+        if let Some(prompt) = &self.error_prompt.prompt {
             status.push_str(&format!("\n[触发提示的错误]\n{}\n", prompt.context()));
         }
         status.push_str(&format!("update_busy={}\n", self.update.is_busy()));
-        if let Some(reading) = self.performance.reading() {
+        if let Some(reading) = &self.performance_reading {
             status.push_str(&format!(
                 "temperature_cpu_c={:?}\ntemperature_gpu_c={:?}\ntemperature_source={}\n",
                 reading.temperatures.cpu, reading.temperatures.gpu, reading.temperatures.source
@@ -2609,7 +2635,7 @@ impl App {
                         tm_core::color::gpu(bar_dark),
                     );
                 }
-                let reading = self.performance.reading();
+                let reading = &self.performance_reading;
                 ui.add_space(6.0);
                 settings_separator(ui, p);
                 if self.performance.error.is_some() {
@@ -2818,16 +2844,21 @@ impl App {
             self.settings.performance_interval,
             self.settings.performance_temperature,
         );
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.performance_reading = self.performance.reading();
+        }
+        let network_tip = self.network_tooltip();
         #[cfg(target_os = "macos")]
         {
             self.speed_title.clear();
             self.speed_tray_retry = Instant::now();
             self.performance_title.clear();
             self.performance_tray_retry = Instant::now();
-            self.sync_speed_tray();
+            self.sync_speed_tray(&network_tip);
             self.sync_performance_tray();
         }
-        self.sync_tray_icon();
+        self.sync_tray_icon(&network_tip);
         #[cfg(windows)]
         self.sync_badge(ctx);
     }
@@ -2846,10 +2877,6 @@ impl App {
         {
             // This full-settings request also includes earlier overlay edits.
             self.overlay_settings_pending = false;
-        }
-        if !self.settings_save.awaiting_read() {
-            self.settings_save
-                .flush(&mut self.settings, Instant::now(), false);
         }
     }
 
@@ -2946,10 +2973,7 @@ impl App {
     }
 
     /// 列表上方的一行：左边「应用 · N」，右边时间窗口分段控件。
-    fn list_header(&mut self, ui: &mut egui::Ui, p: &Palette, lang: Lang) {
-        // 和列表共用筛选逻辑，计数包含没有流量的置顶项。
-        let count = self.listed_rates().len();
-
+    fn list_header(&mut self, ui: &mut egui::Ui, p: &Palette, lang: Lang, count: usize) {
         // 先按控件高度建立整行，再排文字；默认横排的初始高度较小，
         // 后续按钮撑高后不会重新居中已排好的标签。
         ui.allocate_ui_with_layout(
@@ -2990,7 +3014,16 @@ impl App {
         )
     }
 
-    fn list(&mut self, ui: &mut egui::Ui, p: &Palette, lang: Lang, reveal: f32, has_alert: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn list(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        lang: Lang,
+        reveal: f32,
+        has_alert: bool,
+        rates: Vec<AppRate>,
+    ) {
         // 列表用满页脚与提醒行之外的空间，不按整行取整，以免底部空出半行。
         let reserve = FOOTER_BAND + if has_alert { ALERT_H } else { 0.0 };
         let avail = (ui.available_height() - reserve).max(0.0);
@@ -3004,7 +3037,6 @@ impl App {
 
         // 先定下本帧列表：置顶项按固定顺序保留，剩余名额按采样器的流量排名填充。
         // 使用 owned 数据，下面才能 &mut self 取图标和切换置顶。
-        let rates = self.listed_rates();
         let loading = self.latest.is_none() && rates.is_empty();
         let note = if loading {
             None
@@ -3029,6 +3061,7 @@ impl App {
         }
 
         if loading {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
             // 采样器要两个采样点才能差分出速率，第一个可用数据大约在 1–2 秒后。
             // 这段时间画骨架而不是留白：空面板看起来像坏了。
             let rows = ((avail + ROW_GAP) / ROW_H).ceil() as usize;
@@ -3479,6 +3512,9 @@ impl App {
             // 采集异常已经在列表区显示，底部只承载其他独立提醒。
             if let Some(e) = &s.store_error {
                 return Some(lang.format("errors.history_failed", &[("error", e)]));
+            }
+            if let Some(warning) = &s.warning {
+                return Some(warning.clone());
             }
             if s.mock {
                 return Some(lang.t("ui.demo_data_history_is_not_saved").into());
@@ -4943,6 +4979,14 @@ fn app_list_rates(
     app_list_rates_with_restrictions(snapshot, window, settings, &[])
 }
 
+fn app_lookup_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) {
+        std::borrow::Cow::Owned(key.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
 /// 展示层合并置顶项和受限应用，不改动采样快照和历史统计。
 fn app_list_rates_with_restrictions(
     snapshot: Option<&Snapshot>,
@@ -4963,21 +5007,24 @@ fn app_list_rates_with_restrictions(
         .iter()
         .filter(|_| snapshot.is_some())
         .map(String::as_str);
-    let mut listed: Vec<AppRate> = Vec::new();
-    // 必须从完整快照查找，然后应用展示上限；先截断会把受限应用的真实流量丢掉。
-    // 置顶顺序始终优先，受限项紧随其后，两者都保留且不重复占用名额。
+    let mut indexed = std::collections::HashMap::with_capacity(rates.len());
+    for rate in rates {
+        indexed
+            .entry(app_lookup_key(rate.app.as_str()))
+            .or_insert(rate);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut listed = Vec::new();
+    // Pins and restricted applications remain visible even above the row limit.
     for key in pinned.chain(restricted.iter().copied()) {
-        if listed
-            .iter()
-            .any(|rate| crate::settings::same_app(rate.app.as_str(), key))
-        {
+        let normalized = app_lookup_key(key);
+        if !seen.insert(normalized.clone()) {
             continue;
         }
         listed.push(
-            rates
-                .iter()
-                .find(|rate| crate::settings::same_app(rate.app.as_str(), key))
-                .cloned()
+            indexed
+                .get(&normalized)
+                .map(|rate| (*rate).clone())
                 .unwrap_or_else(|| AppRate {
                     app: AppKey::new(key),
                     rx_bps: 0.0,
@@ -4991,10 +5038,7 @@ fn app_list_rates_with_restrictions(
         if listed.len() >= settings.max_apps.max(1) {
             break;
         }
-        if !listed
-            .iter()
-            .any(|existing| crate::settings::same_app(existing.app.as_str(), rate.app.as_str()))
-        {
+        if seen.insert(app_lookup_key(rate.app.as_str())) {
             listed.push(rate.clone());
         }
     }
@@ -5636,6 +5680,22 @@ struct ScreenBox {
     h: f32,
 }
 
+/// No visible entry (for example while Explorer restarts): use the bottom edge
+/// of the selected Windows work area, never the macOS menu-bar y=0 fallback.
+#[cfg(any(windows, test))]
+fn taskbar_fallback_anchor(work: ScreenBox, ppp: f32) -> IconRect {
+    let ppp = ppp.max(1.0);
+    let width = (40.0 * ppp).min(work.w.max(1.0));
+    IconRect {
+        x: (work.x + work.w - 90.0 * ppp).max(work.x),
+        // placement_for rounds the center to an integer for MonitorFromPoint.
+        // Keep it inside this display even if another monitor starts below it.
+        y: work.y + work.h - 2.0,
+        w: width,
+        h: 1.0,
+    }
+}
+
 /// 面板贴边时离屏幕边缘至少留多少（点）
 const EDGE_MARGIN: f32 = 8.0;
 /// 面板和状态栏图标之间的间隙（点）
@@ -5719,6 +5779,31 @@ fn compute_placement(icon: IconRect, work: ScreenBox, ppp: f32) -> Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_prompt_fallback_opens_above_the_selected_work_area_bottom() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for (x, y) in [(0.0, 0.0), (-1920.0, -1080.0), (1920.0, 180.0)] {
+                let work = ScreenBox {
+                    x,
+                    y,
+                    w: 1920.0 * ppp,
+                    h: 1040.0 * ppp,
+                };
+                let icon = taskbar_fallback_anchor(work, ppp);
+                assert!((icon.y + icon.h / 2.0).round() < work.y + work.h);
+                let placement = compute_placement(icon, work, ppp);
+                let top = placement.top_left(PANEL_H, ppp) * ppp;
+                assert!(
+                    placement.up,
+                    "Windows fallback must not mimic a top menu bar"
+                );
+                assert!(top.x >= work.x && top.x + WINDOW_W * ppp <= work.x + work.w);
+                assert!(top.y >= work.y && top.y + PANEL_H * ppp <= work.y + work.h);
+                assert!(top.y > work.y + work.h / 2.0);
+            }
+        }
+    }
 
     #[test]
     fn history_summary_does_not_replace_a_real_zero_with_older_session_traffic() {
@@ -6032,6 +6117,19 @@ mod tests {
             assert_eq!(listed[1], rates[1], "受限应用必须保留所选窗口的真实流量");
             assert_eq!(snapshot.rates, rates);
         }
+    }
+
+    #[test]
+    fn partial_sampler_warning_keeps_valid_application_rates_visible() {
+        let snapshot = Snapshot {
+            rates: vec![sample_rate("browser", 42.0)],
+            warning: Some("ETW events could not all be decoded".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            app_list_rates(Some(&snapshot), Window::Live, &Settings::default()),
+            snapshot.rates
+        );
     }
 
     #[test]
