@@ -661,7 +661,22 @@ impl Updater {
         let Some(pending) = &self.pending_download else {
             return;
         };
-        if pending.install_policy == InstallPolicy::Ask
+        if pending.replacement_error.is_some() && pending.download_mode != DownloadMode::Exhausted {
+            // A fallback that failed verification is not a user-paused download.
+            // Keep latest-release discovery available, including after restart.
+            let version = pending.release.version.clone();
+            let pct = pending
+                .release
+                .asset
+                .as_ref()
+                .and_then(|asset| download::saved_progress(asset, &version, &self.root))
+                .unwrap_or(0.0);
+            self.download_failed(
+                version,
+                pct,
+                "保留的更新安装包缺失或校验失败，请重新检查更新 / Retained update package is missing or invalid; check for updates again".into(),
+            );
+        } else if pending.install_policy == InstallPolicy::Ask
             && pending.download_mode == DownloadMode::Automatic
         {
             let release = pending.release.clone();

@@ -508,3 +508,102 @@ fn corrupt_backup_is_never_offered_and_late_checks_cannot_replace_installation()
     updater.poll();
     assert_eq!(updater.phase, phase);
 }
+
+#[test]
+fn unusable_fallback_keeps_latest_discovery_available() {
+    for missing in [false, true] {
+        for interrupted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut updater = replacement(root.path());
+            let old_path = download::installer_path(OLD, root.path()).unwrap();
+            if missing {
+                std::fs::remove_file(old_path).unwrap();
+            } else {
+                write_installer(root.path(), OLD, b"bad");
+            }
+            if interrupted {
+                drop(updater);
+                updater = Updater::new();
+                updater.restore_download_from(root.path().to_owned());
+            } else {
+                updater
+                    .tx
+                    .send(Event::DownloadFailed("new package unavailable".into()))
+                    .unwrap();
+            }
+            settle(&mut updater);
+
+            let assert_recoverable = |updater: &mut Updater, notify: bool| {
+                assert!(!updater.can_install_cached());
+                assert!(updater.take_install_action().is_none());
+                assert!(
+                    updater.can_check(),
+                    "latest discovery disabled; missing={missing}, interrupted={interrupted}, notify={notify}, phase={:?}",
+                    updater.phase,
+                );
+                let Phase::Paused {
+                    version,
+                    pct,
+                    error: Some(error),
+                } = &updater.phase
+                else {
+                    panic!(
+                        "unusable fallback must expose an error: {:?}",
+                        updater.phase
+                    );
+                };
+                assert_eq!(version, OLD);
+                assert_eq!(*pct, 0.0, "invalid installer is not downloaded progress");
+                assert!(!error.trim().is_empty());
+                let error = error.clone();
+                if notify {
+                    assert!(error.contains("missing or invalid"));
+                    assert_eq!(updater.take_download_error(), Some(error));
+                } else {
+                    assert!(updater.take_download_error().is_none());
+                }
+                let durable = read_pending(root.path());
+                assert_eq!(durable.release.version, OLD);
+                assert!(matches!(durable.download_mode, DownloadMode::Exhausted));
+            };
+            assert_recoverable(&mut updater, true);
+
+            drop(updater);
+            let mut restored = Updater::new();
+            restored.restore_download_from(root.path().to_owned());
+            settle(&mut restored);
+            assert_recoverable(&mut restored, false);
+
+            let (package_url, release_package, package_server) = serve_gated(b"new");
+            let mut release = pending(NEW, b"new").release;
+            release.asset.as_mut().unwrap().url = package_url;
+            let (url, manifest_server) = serve_manifest(Some(&release));
+            restored.check_source(Some(url));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while restored.is_checking() {
+                restored.poll();
+                assert!(Instant::now() < deadline, "latest discovery did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                matches!(&restored.phase, Phase::Downloading { version, .. } if version == NEW)
+            );
+            assert_eq!(read_pending(root.path()).release.version, NEW);
+            release_package.send(()).unwrap();
+            settle(&mut restored);
+            manifest_server.join().unwrap();
+            package_server.join().unwrap();
+            assert_eq!(restored.ready_prompt_version(), Some(NEW));
+            assert_eq!(
+                restored.take_install_action(),
+                Some(InstallAction::Prompt {
+                    version: NEW.into(),
+                }),
+            );
+            assert_eq!(
+                std::fs::read(download::installer_path(NEW, root.path()).unwrap()).unwrap(),
+                b"new",
+            );
+        }
+    }
+}

@@ -328,9 +328,11 @@ mod tests {
             .unwrap();
         locked.lock().unwrap();
         remove_superseded(root.path(), "0.2.4").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"partial");
+        // Windows byte-range locks deny reads through a second handle.
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 7);
         assert_eq!(std::fs::read(&installer).unwrap(), b"installer");
         drop(locked);
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial");
         remove_superseded(root.path(), "0.2.4").unwrap();
         assert!(!version.exists());
     }

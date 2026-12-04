@@ -2658,7 +2658,8 @@ impl App {
                     settings_separator(ui, p);
                     ui.add_space(6.0);
                     self.sensor_component_controls(ui, p, lang);
-                    if let Some(thermal) = reading
+                    if let Some(thermal) = self
+                        .performance_reading
                         .as_ref()
                         .map(|r| &r.temperatures)
                         .filter(|r| r.cpu.is_none())
