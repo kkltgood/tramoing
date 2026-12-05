@@ -14,6 +14,7 @@
 
 Var UpgradeMode
 Var UpdateParentPid
+Var RestartOldAppAllowed
 
 Function .onInit
   !ifdef TRAMOING_SENSOR_COMPONENT
@@ -38,6 +39,7 @@ Function .onInit
   !endif
   StrCpy $UpgradeMode 0
   StrCpy $UpdateParentPid ""
+  StrCpy $RestartOldAppAllowed 0
   ${GetParameters} $0
   !ifdef TRAMOING_UPGRADE_TEST_TRACE
     WriteINIStr "$EXEDIR\result.ini" "trace" "arguments" "$0"
@@ -107,7 +109,8 @@ Function WaitForUpdateParent
   !endif
   ${If} $UpdateParentPid != ""
     DetailPrint "正在等待程序保存历史并退出..."
-    System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $UpdateParentPid) p.r0'
+    System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $UpdateParentPid) p.r0 ?e'
+    Pop $2
     ${If} $0 P<> 0
       !ifdef TRAMOING_UPGRADE_TEST_TRACE
         WriteINIStr "$EXEDIR\result.ini" "trace" "parent_handle" "$0"
@@ -123,7 +126,8 @@ Function WaitForUpdateParent
         Abort "程序尚未退出，更新已停止。请退出 Tramoing 后重试。"
       ${EndIf}
     ${Else}
-      System::Call 'kernel32::GetLastError() i.r1'
+      ; Capture OpenProcess's error before NSIS comparisons/plugins can replace it.
+      StrCpy $1 $2
       !ifdef TRAMOING_UPGRADE_TEST_TRACE
         WriteINIStr "$EXEDIR\result.ini" "trace" "open_error" "$1"
       !endif
@@ -134,6 +138,9 @@ Function WaitForUpdateParent
         Abort "无法等待程序退出（错误 $1），更新已停止。"
       ${EndIf}
     ${EndIf}
+    ; A failed wait must never race a still-exiting single-instance UI. Only a
+    ; confirmed exit allows the failure callback to reopen the original program.
+    StrCpy $RestartOldAppAllowed 1
   ${EndIf}
 FunctionEnd
 

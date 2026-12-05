@@ -148,6 +148,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./scripts/verify-windows-upgrade.ps1 -Architecture $env:PACKAGE_ARCH
+      - name: Verify Windows directory permissions and installer rollback
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          ./scripts/verify-windows-permission-repair.ps1
+          ./scripts/verify-windows-directory.ps1
+          ./scripts/verify-windows-transaction.ps1
       - name: Verify optional component installer
         if: matrix.platform == 'windows-x86_64'
         shell: powershell

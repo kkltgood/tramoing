@@ -1,10 +1,11 @@
 ﻿# Manage only this product's system-registered tasks. The transaction directory
 # and every executable used by a restored task must be protected from replacement.
 param(
-    [Parameter(Mandatory)][ValidateSet('CheckDirectory', 'Capture', 'StopOriginal', 'StopReplacement', 'Resume', 'Restore')]
+    [Parameter(Mandatory)][ValidateSet('CheckDirectory', 'PlanDirectoryRepair', 'RepairDirectory', 'Capture', 'StopOriginal', 'StopReplacement', 'Resume', 'Restore')]
     [string]$Operation,
     [Parameter(Mandatory)][string]$InstallDir,
-    [Parameter(Mandatory)][string]$StatePath
+    [Parameter(Mandatory)][string]$StatePath,
+    [string]$ExpectedRepairSummaryFile = ''
 )
 $ErrorActionPreference = 'Stop'
 # Run only inbox Windows PowerShell modules in this elevated process.
@@ -178,9 +179,35 @@ function Invoke-TaskTransaction($folder, [string]$Operation, [string]$InstallDir
         }
     }
 }
+function Read-PermissionRepairConsentFile([string]$Path) {
+    if (-not $Path) { throw 'The displayed permission-repair confirmation is required.' }
+    # NSIS retains a write handle that shares READ only. Our reader must share
+    # WRITE with that existing handle; no additional writer or deleter can open it.
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        if ($stream.Length -gt 4096) { throw 'Permission-repair confirmation is too large.' }
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::Unicode, $true)
+        try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 # Tests inject an isolated Scheduler folder into the function above. Normal
 # installer calls always address the real product tasks in the root folder.
 if ($MyInvocation.InvocationName -eq '.') { return }
+if ($Operation -in 'PlanDirectoryRepair', 'RepairDirectory') {
+    . (Join-Path $PSScriptRoot 'permission-repair.ps1')
+    if ($Operation -eq 'PlanDirectoryRepair') {
+        $summary = Invoke-InstallPermissionRepair $InstallDir $true
+        # nsExec output follows the console code page. Use a Unicode file for
+        # the actual consent text, including paths outside the system code page.
+        [IO.File]::WriteAllText($StatePath, $summary, [Text.Encoding]::Unicode)
+        Write-Output $summary
+    } else {
+        $expected = Read-PermissionRepairConsentFile $ExpectedRepairSummaryFile
+        Invoke-InstallPermissionRepair $InstallDir $false $expected
+    }
+    return
+}
 Assert-ProtectedPath $InstallDir ($Operation -eq 'CheckDirectory')
 if ($Operation -eq 'CheckDirectory') { return }
 $service = New-Object -ComObject Schedule.Service

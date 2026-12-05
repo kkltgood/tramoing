@@ -132,6 +132,7 @@ try {
         $result = Run-Case $caseRoot "/UPDATE /APP_PID=$($parent.Id) /D=$installedDir"
         Assert-That $parent.HasExited 'Installer did not wait for the old application to exit.'
         Assert-Upgraded $result $installedDir
+        $exitedParentPid = $parent.Id
         # Reuse the already exited PID to cover the other side of the handoff race.
         $result = Run-Case $caseRoot "/UPDATE /APP_PID=$($parent.Id) /D=$installedDir"
         Assert-Upgraded $result $installedDir
@@ -198,6 +199,14 @@ try {
     Assert-That ([IO.File]::ReadAllText((Join-Path $installedDir 'tramoing.exe')) -eq 'old payload') 'Files changed before the parent exited.'
     Write-Output 'PASS parent timeout stops the update before changing files'
 
+    $caseRoot = New-Case 'failed-before-parent-wait'
+    $installedDir = Join-Path $caseRoot 'app'
+    Set-Installed $installedDir
+    [IO.File]::WriteAllText((Join-Path $caseRoot 'fail-before-wait'), '')
+    $result = Run-Case $caseRoot "/S /UPDATE /APP_PID=$PID /D=$installedDir" 1
+    Assert-That ($result.Contains('failed=1') -and $result.Contains('restart_allowed=0') -and -not $result.Contains('restarted=1')) 'Early preparation failure restarted an existing application.'
+    Write-Output 'PASS early preparation failure does not race an existing application'
+
     $caseRoot = New-Case 'failed-install'
     $installedDir = Join-Path $caseRoot 'app'
     Set-Installed $installedDir
@@ -205,6 +214,22 @@ try {
     $result = Run-Case $caseRoot "/S /UPDATE /D=$installedDir" 1
     Assert-That ($result.Contains('failed=1') -and -not $result.Contains('restarted=1')) 'Failed install restarted the application.'
     Write-Output 'PASS failed installation does not run the success restart callback'
+
+    foreach ($failureCase in @('parent-exited', 'ui-stopped')) {
+        $caseRoot = New-Case "failed-after-$failureCase"
+        $installedDir = Join-Path $caseRoot 'app'
+        Set-Installed $installedDir
+        [IO.File]::WriteAllText((Join-Path $caseRoot 'fail-install'), '')
+        $arguments = "/S /UPDATE /APP_PID=$exitedParentPid /D=$installedDir"
+        if ($failureCase -eq 'ui-stopped') {
+            [IO.File]::WriteAllText((Join-Path $caseRoot 'stop-ui'), '')
+            $arguments = "/S /UPDATE /D=$installedDir"
+        }
+        $result = Run-Case $caseRoot $arguments 1
+        Assert-That ($result.Contains('failed=1') -and $result.Contains('restart_allowed=1') -and $result.Contains('restarted=1')) 'Failed update did not reopen the confirmed-stopped old application.'
+        Assert-That ([IO.File]::ReadAllText((Join-Path $installedDir 'tramoing.exe')) -eq 'old payload') 'Failed update changed the original payload.'
+        Write-Output "PASS failure reopens original program only after $failureCase"
+    }
 
     $caseRoot = New-Case 'missing-update-target'
     $result = Run-Case $caseRoot "/S /UPDATE /D=$caseRoot\missing" 1

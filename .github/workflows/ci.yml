@@ -69,6 +69,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./scripts/verify-windows-transaction.ps1
+      - name: Verify custom installation directory repair flow
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          ./scripts/verify-windows-permission-repair.ps1
+          ./scripts/verify-windows-directory.ps1
       - name: Check macOS packaging script syntax
         if: runner.os == 'macOS'
         run: |

@@ -52,14 +52,24 @@ FunctionEnd
 
 Function .onInstFailed
   WriteINIStr "$EXEDIR\result.ini" "test" "failed" "1"
+  WriteINIStr "$EXEDIR\result.ini" "test" "restart_allowed" "$RestartOldAppAllowed"
+  ${If} $UpgradeMode == 1
+  ${AndIf} $RestartOldAppAllowed == 1
+    Call LaunchApp
+  ${EndIf}
   SetErrorLevel 1
   Quit
 FunctionEnd
 
 Section "Test payload"
+  ; Model an early mutex/preparation failure before parent handoff completes.
+  IfFileExists "$EXEDIR\fail-before-wait" 0 +3
+    SetErrorLevel 1
+    Abort "Simulated early failure"
   Call WaitForUpdateParent
   IfFileExists "$EXEDIR\stop-ui" 0 stop_ui_done
     !insertmacro STOP_UI "${TEST_UI_EXE}"
+    StrCpy $RestartOldAppAllowed 1
   stop_ui_done:
   ; Simulate a helper registration failure after entering the install section.
   IfFileExists "$EXEDIR\fail-install" 0 +3

@@ -120,6 +120,14 @@ FunctionEnd
 
 Function .onInstFailed
   Call RollbackInstallTransaction
+  ; An update already asked the old UI to exit. A rejected directory repair or
+  ; successful payload rollback must not leave the user without their old app.
+  ${If} $UpgradeMode == 1
+  ${AndIf} $RestartOldAppAllowed == 1
+  ${AndIf} $TxnRollbackFailed != 1
+    IfFileExists "$INSTDIR\${APP_EXE}" 0 +2
+      Call LaunchApp
+  ${EndIf}
   SetErrorLevel 1
 FunctionEnd
 
@@ -161,6 +169,72 @@ FunctionEnd
   Pop $0
 !macroend
 
+!include "directory.nsh"
+
+Function CheckInstallDirectory
+  !insertmacro MANAGE_TASKS CheckDirectory
+FunctionEnd
+
+Function DescribeInstallDirectoryRepair
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\transaction-tasks.ps1" -Operation PlanDirectoryRepair -InstallDir "$INSTDIR" -StatePath "$PLUGINSDIR\permission-plan.txt"'
+  Pop $0
+  ${If} $0 != 0
+    Return
+  ${EndIf}
+  StrCpy $PermissionRepairSummary ""
+  ClearErrors
+  FileOpen $1 "$PLUGINSDIR\permission-plan.txt" r
+  IfErrors directory_plan_failed
+  directory_plan_read:
+    FileReadUTF16LE $1 $2
+    IfErrors directory_plan_done
+    StrCpy $PermissionRepairSummary "$PermissionRepairSummary$2"
+    Goto directory_plan_read
+  directory_plan_done:
+  FileClose $1
+  ${If} $PermissionRepairSummary == ""
+    Goto directory_plan_failed
+  ${EndIf}
+  DetailPrint "$PermissionRepairSummary"
+  StrCpy $0 0
+  Return
+  directory_plan_failed:
+    StrCpy $0 1
+FunctionEnd
+
+Function ConfirmInstallDirectoryRepair
+  StrCpy $0 0
+  ; Silent deployment must never imply approval to change shared ancestors.
+  IfSilent directory_repair_no
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "保留当前安装位置：$\r$\n$INSTDIR$\r$\n$\r$\n旧目录权限允许普通用户替换管理员采集助手。是否修复权限后继续更新？$\r$\n$\r$\n$PermissionRepairSummary$\r$\n$\r$\n修复会保护这些目录及 Tramoing 程序文件，保留其他软件子目录的访问权限。原权限会先备份；设置和历史数据不受影响。" IDYES directory_repair_yes
+  directory_repair_no:
+    Return
+  directory_repair_yes:
+    StrCpy $0 1
+FunctionEnd
+
+Function RepairInstallDirectory
+  ; Keep the exact displayed text out of NSIS's bounded command-line buffer.
+  ; CREATE_NEW plus a held read/write handle sharing READ only binds the file
+  ; to this confirmation and prevents replacement or edits while PowerShell runs.
+  System::Call 'kernel32::CreateFileW(w "$PLUGINSDIR\permission-consent.txt", i 0xC0000000, i 1, p 0, i 1, i 0x100, p 0) p.r3'
+  ${If} $3 P= -1
+    StrCpy $0 1
+    Return
+  ${EndIf}
+  ClearErrors
+  FileWriteUTF16LE /BOM $3 "$PermissionRepairSummary"
+  IfErrors directory_consent_failed
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\transaction-tasks.ps1" -Operation RepairDirectory -InstallDir "$INSTDIR" -StatePath "$PLUGINSDIR\permission-plan.txt" -ExpectedRepairSummaryFile "$PLUGINSDIR\permission-consent.txt"'
+  Pop $0
+  Goto directory_consent_done
+  directory_consent_failed:
+    StrCpy $0 1
+  directory_consent_done:
+    FileClose $3
+    Delete "$PLUGINSDIR\permission-consent.txt"
+FunctionEnd
+
 Function StopChangedTransactionHelper
   ${If} $TxnHelperAttempted == 1
     !insertmacro MANAGE_TASKS StopReplacement
@@ -192,11 +266,8 @@ Section "-升级准备：暂存文件并关闭旧进程" SEC_PRE
   Call WaitForUpdateParent
   InitPluginsDir
   File /oname=$PLUGINSDIR\transaction-tasks.ps1 "transaction-tasks.ps1"
-  !insertmacro MANAGE_TASKS CheckDirectory
-  ${If} $0 != 0
-    SetErrorLevel 1
-    Abort "安装目录必须位于本机受保护的位置，例如 Program Files。请检查目录的所有者、写入权限及重解析点。"
-  ${EndIf}
+  File /oname=$PLUGINSDIR\permission-repair.ps1 "permission-repair.ps1"
+  Call EnsureInstallDirectory
   Call BeginInstallTransaction
   ; Decompression and disk-space errors happen before any old file is changed.
   ClearErrors
@@ -217,6 +288,7 @@ Section "-升级准备：暂存文件并关闭旧进程" SEC_PRE
   DetailPrint "正在关闭旧的 Tramoing 进程..."
   !insertmacro STOP_UI "${APP_EXE}"
   !insertmacro STOP_UI "${LEGACY_APP_EXE}"
+  StrCpy $RestartOldAppAllowed 1
 
   ; 计划任务在登录时以最高权限拉起助手，先让它退下来，避免拷贝期间
   ; 任务调度器又把旧 exe 拉起来重新占住文件。
